@@ -1,0 +1,9 @@
+/target
+apps/desktop/node_modules
+apps/desktop/dist
+apps/desktop/src-tauri/target
+**/*.rs.bk
+.DS_Store
+Thumbs.db
+/logs
+/*.zip

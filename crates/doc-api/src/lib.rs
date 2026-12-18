@@ -1,0 +1,1905 @@
+use axum::extract::{Path as AxumPath, State};
+use axum::http::{header, StatusCode};
+use axum::middleware::{self, Next};
+use axum::extract::Request;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use doc_core::{
+    apply_patch, canonicalize_document, export_json, validate_document, Block, BlockKind,
+    build_structural_template, generate_json_schema, list_structural_templates, DocError, DocPatchOp, Document, DocumentMeta, Inline, ThemeTokens, CURRENT_SCHEMA_VERSION,
+};
+use doc_docx::{render_docx, DocxRenderOptions};
+use doc_html::{render_html, HtmlMode, HtmlRenderOptions};
+use doc_plugin::{fetch_document_from_lark, list_lark_history, revert_lark_history, search_lark_docs, sync_document_to_lark, PluginHost};
+use std::collections::HashMap;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::fs;
+use std::io::Write;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::net::TcpListener;
+use tokio::task::JoinHandle;
+
+pub type DocChangeCallback = Arc<dyn Fn(Document, String, String) + Send + Sync>;
+pub type WorkspaceCommandCallback = Arc<dyn Fn(String, Value) + Send + Sync>;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceTab {
+    pub id: String,
+    pub doc_id: String,
+    pub title: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceWindow {
+    pub window: String,
+    pub seq: u64,
+    pub active_tab_id: String,
+    pub tabs: Vec<WorkspaceTab>,
+}
+
+/// 人机共享文档状态。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SharedDocState {
+    pub doc: Document,
+    pub path: String,
+}
+
+/// 块级 Diff 变更类型。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DiffKind {
+    Added,
+    Removed,
+    Modified,
+    MetaChanged,
+}
+
+/// 单个结构块的变更详情。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BlockDiffItem {
+    pub kind: DiffKind,
+    pub block_id: String,
+    pub block_type: String,
+    pub label: String,
+    pub before: Option<String>,
+    pub after: Option<String>,
+}
+
+/// 两个版本之间的完整文档 Diff。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DocDiff {
+    pub from_rev: Option<u64>,
+    pub to_rev: u64,
+    pub added_count: usize,
+    pub removed_count: usize,
+    pub modified_count: usize,
+    pub items: Vec<BlockDiffItem>,
+}
+
+/// 历史版本快照（版本控制记录与回滚用）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DocSnapshot {
+    pub rev: u64,
+    pub timestamp_ms: u64,
+    pub source: String,
+    pub title: String,
+    pub block_count: usize,
+    pub doc: Document,
+    pub diff: DocDiff,
+}
+
+/// 快照摘要（含 Diff 统计，不含大体积正文）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DocSnapshotSummary {
+    pub rev: u64,
+    pub timestamp_ms: u64,
+    pub source: String,
+    pub title: String,
+    pub block_count: usize,
+    pub added_count: usize,
+    pub removed_count: usize,
+    pub modified_count: usize,
+    pub diff_summary: String,
+}
+
+const MAX_HISTORY_SNAPSHOTS: usize = 30;
+
+fn block_type_label(block: &Block) -> (&'static str, &'static str) {
+    match &block.kind {
+        BlockKind::Heading { .. } => ("heading", "标题"),
+        BlockKind::Paragraph { .. } => ("paragraph", "段落"),
+        BlockKind::List { .. } => ("list", "列表"),
+        BlockKind::Quote { .. } => ("quote", "引用"),
+        BlockKind::Callout { .. } => ("callout", "提示框"),
+        BlockKind::CodeBlock { .. } => ("code_block", "代码块"),
+        BlockKind::Table { .. } => ("table", "表格"),
+        BlockKind::Image { .. } => ("image", "图片"),
+        BlockKind::Divider => ("divider", "分割线"),
+        BlockKind::PageBreak => ("page_break", "分页符"),
+        BlockKind::Toc { .. } => ("toc", "目录"),
+        BlockKind::Grid { .. } => ("grid", "分栏"),
+    }
+}
+
+fn inlines_plain_text(inlines: &[Inline]) -> String {
+    let mut s = String::new();
+    for i in inlines {
+        match i {
+            Inline::Text { text, .. } => s.push_str(text),
+            Inline::LineBreak => s.push('\n'),
+        }
+    }
+    s
+}
+
+fn block_readable_text(block: &Block) -> String {
+    match &block.kind {
+        BlockKind::Heading { level, inlines } => {
+            format!("[H{level}] {}", inlines_plain_text(inlines))
+        }
+        BlockKind::Paragraph { inlines, .. } => inlines_plain_text(inlines),
+        BlockKind::List { kind, items } => items
+            .iter()
+            .map(|item| {
+                let prefix = match (kind, item.checked) {
+                    (doc_core::ListKind::Task, Some(true)) => "[x] ",
+                    (doc_core::ListKind::Task, _) => "[ ] ",
+                    (doc_core::ListKind::Ordered, _) => "1. ",
+                    _ => "• ",
+                };
+                format!("{prefix}{}", inlines_plain_text(&item.inlines))
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        BlockKind::Quote {
+            inlines,
+            attribution,
+        } => {
+            let mut s = inlines_plain_text(inlines);
+            if let Some(a) = attribution {
+                s.push_str(&format!(" — {a}"));
+            }
+            s
+        }
+        BlockKind::Callout { title, blocks, .. } => {
+            let mut parts = Vec::new();
+            if let Some(t) = title {
+                parts.push(t.clone());
+            }
+            for b in blocks {
+                parts.push(block_readable_text(b));
+            }
+            parts.join("\n")
+        }
+        BlockKind::CodeBlock { language, code, .. } => {
+            let lang = language.as_deref().unwrap_or("text");
+            format!("```{lang}\n{code}\n```")
+        }
+        BlockKind::Table { headers, rows, .. } => {
+            let fmt_rows = |rs: &[doc_core::TableRow]| -> Vec<String> {
+                rs.iter()
+                    .map(|r| {
+                        r.cells
+                            .iter()
+                            .map(|c| inlines_plain_text(&c.inlines))
+                            .collect::<Vec<_>>()
+                            .join(" | ")
+                    })
+                    .collect()
+            };
+            let mut all = fmt_rows(headers);
+            all.extend(fmt_rows(rows));
+            all.join("\n")
+        }
+        BlockKind::Image { src, caption, .. } => {
+            let cap = caption.as_deref().unwrap_or("");
+            if src.starts_with("data:") {
+                format!("[图片] {cap}")
+            } else {
+                format!("[图片: {src}] {cap}")
+            }
+        }
+        BlockKind::Divider => "---".to_string(),
+        BlockKind::PageBreak => "=== 分页符 ===".to_string(),
+        BlockKind::Toc { title, .. } => format!("[目录] {}", title.as_deref().unwrap_or("目录")),
+        BlockKind::Grid { columns } => columns
+            .iter()
+            .flat_map(|c| c.blocks.iter().map(block_readable_text))
+            .collect::<Vec<_>>()
+            .join(" | "),
+    }
+}
+
+/// 计算两个文档版本之间的结构化 Diff。
+pub fn compute_doc_diff(prev: Option<&Document>, curr: &Document) -> DocDiff {
+    let Some(old) = prev else {
+        return DocDiff {
+            from_rev: None,
+            to_rev: curr.rev,
+            added_count: 0,
+            removed_count: 0,
+            modified_count: 0,
+            items: Vec::new(),
+        };
+    };
+
+    let mut items = Vec::new();
+    let mut added_count = 0usize;
+    let mut removed_count = 0usize;
+    let mut modified_count = 0usize;
+
+    let meta_fields: [(&str, String, String); 5] = [
+        ("文档标题", old.meta.title.clone(), curr.meta.title.clone()),
+        (
+            "副标题",
+            old.meta.subtitle.clone().unwrap_or_default(),
+            curr.meta.subtitle.clone().unwrap_or_default(),
+        ),
+        (
+            "摘要",
+            old.meta.summary.clone().unwrap_or_default(),
+            curr.meta.summary.clone().unwrap_or_default(),
+        ),
+        (
+            "日期",
+            old.meta.date.clone().unwrap_or_default(),
+            curr.meta.date.clone().unwrap_or_default(),
+        ),
+        ("作者", old.meta.authors.join(", "), curr.meta.authors.join(", ")),
+    ];
+    for (label, before_val, after_val) in meta_fields {
+        if before_val != after_val {
+            modified_count += 1;
+            items.push(BlockDiffItem {
+                kind: DiffKind::MetaChanged,
+                block_id: "meta".to_string(),
+                block_type: "meta".to_string(),
+                label: label.to_string(),
+                before: Some(before_val),
+                after: Some(after_val),
+            });
+        }
+    }
+
+    let old_map: HashMap<&str, &Block> = old.blocks.iter().map(|b| (b.id.as_str(), b)).collect();
+    let new_map: HashMap<&str, &Block> = curr.blocks.iter().map(|b| (b.id.as_str(), b)).collect();
+
+    for old_b in &old.blocks {
+        if !new_map.contains_key(old_b.id.as_str()) {
+            let (bt, label) = block_type_label(old_b);
+            removed_count += 1;
+            items.push(BlockDiffItem {
+                kind: DiffKind::Removed,
+                block_id: old_b.id.clone(),
+                block_type: bt.to_string(),
+                label: label.to_string(),
+                before: Some(block_readable_text(old_b)),
+                after: None,
+            });
+        }
+    }
+
+    for new_b in &curr.blocks {
+        match old_map.get(new_b.id.as_str()) {
+            None => {
+                let (bt, label) = block_type_label(new_b);
+                added_count += 1;
+                items.push(BlockDiffItem {
+                    kind: DiffKind::Added,
+                    block_id: new_b.id.clone(),
+                    block_type: bt.to_string(),
+                    label: label.to_string(),
+                    before: None,
+                    after: Some(block_readable_text(new_b)),
+                });
+            }
+            Some(old_b) => {
+                if serde_json::to_value(old_b).ok() != serde_json::to_value(new_b).ok() {
+                    let (bt, label) = block_type_label(new_b);
+                    modified_count += 1;
+                    items.push(BlockDiffItem {
+                        kind: DiffKind::Modified,
+                        block_id: new_b.id.clone(),
+                        block_type: bt.to_string(),
+                        label: label.to_string(),
+                        before: Some(block_readable_text(old_b)),
+                        after: Some(block_readable_text(new_b)),
+                    });
+                }
+            }
+        }
+    }
+
+    DocDiff {
+        from_rev: Some(old.rev),
+        to_rev: curr.rev,
+        added_count,
+        removed_count,
+        modified_count,
+        items,
+    }
+}
+
+fn format_diff_summary(diff: &DocDiff) -> String {
+    if diff.from_rev.is_none() {
+        return "初始版本".to_string();
+    }
+    let mut parts = Vec::new();
+    if diff.added_count > 0 {
+        parts.push(format!("+{} 块", diff.added_count));
+    }
+    if diff.modified_count > 0 {
+        parts.push(format!("~{} 处修改", diff.modified_count));
+    }
+    if diff.removed_count > 0 {
+        parts.push(format!("-{} 块", diff.removed_count));
+    }
+    if parts.is_empty() {
+        "无内容变更".to_string()
+    } else {
+        parts.join(" · ")
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+// Opening legacy JSON may generate missing/duplicate IDs in memory. Compare the
+// original disk document without mistaking those generated IDs for edits.
+fn disk_matches_baseline(disk: &Document, base: &Document) -> bool {
+    fn align(disk: &[Block], base: &mut [Block], seen: &mut std::collections::HashSet<String>) {
+        for (d, b) in disk.iter().zip(base.iter_mut()) {
+            if d.id.trim().is_empty() || !seen.insert(d.id.clone()) { b.id = d.id.clone(); }
+            match (&d.kind, &mut b.kind) {
+                (BlockKind::List { items: di, .. }, BlockKind::List { items: bi, .. }) => {
+                    for (d, b) in di.iter().zip(bi.iter_mut()) { align(&d.children, &mut b.children, seen); }
+                }
+                (BlockKind::Callout { blocks: db, .. }, BlockKind::Callout { blocks: bb, .. }) => align(db, bb, seen),
+                (BlockKind::Grid { columns: dc }, BlockKind::Grid { columns: bc }) => {
+                    for (d, b) in dc.iter().zip(bc.iter_mut()) { align(&d.blocks, &mut b.blocks, seen); }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut expected = base.clone();
+    if disk.doc_id.trim().is_empty() { expected.doc_id = disk.doc_id.clone(); }
+    if disk.schema_version.trim().is_empty() { expected.schema_version = disk.schema_version.clone(); }
+    if disk.rev == 0 { expected.rev = 0; }
+    align(&disk.blocks, &mut expected.blocks, &mut std::collections::HashSet::new());
+    disk == &expected
+}
+
+pub fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let temp = parent.join(format!(".json2docx-{}.tmp", uuid::Uuid::new_v4().simple()));
+    let result = (|| {
+        let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        replace_file(&temp, path)
+    })();
+    if result.is_err() { let _ = fs::remove_file(&temp); }
+    result
+}
+
+#[cfg(not(windows))]
+fn replace_file(from: &Path, to: &Path) -> std::io::Result<()> { fs::rename(from, to) }
+
+#[cfg(windows)]
+fn replace_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    extern "system" { fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32; }
+    let from: Vec<u16> = from.as_os_str().encode_wide().chain(Some(0)).collect();
+    let to: Vec<u16> = to.as_os_str().encode_wide().chain(Some(0)).collect();
+    // REPLACE_EXISTING | WRITE_THROUGH; source and destination share a directory.
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0x1 | 0x8) } == 0 {
+        Err(std::io::Error::last_os_error())
+    } else { Ok(()) }
+}
+
+/// 线程安全的唯一数据源状态管理器（桌面端 UI 与 AI Agent 共用）。
+#[derive(Clone)]
+pub struct DocumentStore {
+    inner: Arc<RwLock<SharedDocState>>,
+    history: Arc<RwLock<Vec<DocSnapshot>>>,
+    on_external_change: Arc<RwLock<Option<DocChangeCallback>>>,
+    api_token: Arc<String>,
+    workspace: Arc<RwLock<HashMap<String, WorkspaceWindow>>>,
+    workspace_callback: Arc<RwLock<Option<WorkspaceCommandCallback>>>,
+    workspace_pending: Arc<Mutex<HashMap<String, std::sync::mpsc::SyncSender<Result<Value, String>>>>>,
+}
+
+impl DocumentStore {
+    pub fn new(mut doc: Document, path: impl Into<String>) -> Self {
+        canonicalize_document(&mut doc);
+        let init_diff = compute_doc_diff(None, &doc);
+        let init_snap = DocSnapshot {
+            rev: doc.rev,
+            timestamp_ms: now_ms(),
+            source: "init".to_string(),
+            title: doc.meta.title.clone(),
+            block_count: doc.blocks.len(),
+            doc: doc.clone(),
+            diff: init_diff,
+        };
+        Self {
+            inner: Arc::new(RwLock::new(SharedDocState {
+                doc,
+                path: path.into(),
+            })),
+            history: Arc::new(RwLock::new(vec![init_snap])),
+            on_external_change: Arc::new(RwLock::new(None)),
+            api_token: Arc::new(format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple())),
+            workspace: Arc::new(RwLock::new(HashMap::new())),
+            workspace_callback: Arc::new(RwLock::new(None)),
+            workspace_pending: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn api_token(&self) -> &str { self.api_token.as_str() }
+
+    pub fn register_workspace(&self, window: String, seq: u64, active_tab_id: String, tabs: Vec<WorkspaceTab>) {
+        if let Ok(mut windows) = self.workspace.write() {
+            if windows.get(&window).map(|w| w.seq > seq).unwrap_or(false) { return; }
+            windows.insert(window.clone(), WorkspaceWindow { window, seq, active_tab_id, tabs });
+        }
+    }
+
+    pub fn remove_workspace(&self, window: &str) {
+        if let Ok(mut windows) = self.workspace.write() { windows.remove(window); }
+    }
+
+    pub fn set_workspace_callback(&self, callback: WorkspaceCommandCallback) {
+        if let Ok(mut cb) = self.workspace_callback.write() { *cb = Some(callback); }
+    }
+
+    pub fn acknowledge_workspace_command(&self, id: &str, result: Result<Value, String>) {
+        if let Ok(mut pending) = self.workspace_pending.lock() {
+            if let Some(sender) = pending.remove(id) { let _ = sender.send(result); }
+        }
+    }
+
+    fn workspace_command(&self, window: &str, tab_id: &str, action: &str) -> Result<Value, DocError> {
+        let exists = self.workspace.read().map(|w| w.get(window).map(|w| w.tabs.iter().any(|t| t.id == tab_id)).unwrap_or(false)).unwrap_or(false);
+        if !exists { return Err(DocError::NotFound("窗口或标签不存在".into())); }
+        let callback = self.workspace_callback.read().ok().and_then(|cb| cb.clone()).ok_or_else(|| DocError::Render("桌面工作台未连接".into()))?;
+        let id = uuid::Uuid::new_v4().to_string();
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        self.workspace_pending.lock().map_err(|_| DocError::Render("工作台请求锁不可用".into()))?.insert(id.clone(), sender);
+        callback(window.into(), json!({"request_id": id.clone(), "action": action, "tab_id": tab_id}));
+        let result = receiver.recv_timeout(std::time::Duration::from_secs(30));
+        if let Ok(mut pending) = self.workspace_pending.lock() { pending.remove(&id); }
+        result.map_err(|_| DocError::Render("桌面工作台未在时限内响应".into()))?.map_err(DocError::Render)
+    }
+
+    fn push_snapshot(&self, doc: &Document, source: &str) {
+        if let Ok(mut hist) = self.history.write() {
+            if hist.last().map(|s| &s.doc == doc).unwrap_or(false) {
+                return;
+            }
+            let previous = hist.iter().rev().find(|s| s.doc.doc_id == doc.doc_id);
+            let diff = compute_doc_diff(previous.map(|s| &s.doc), doc);
+            if previous.is_some() && diff.items.is_empty() {
+                return;
+            }
+            hist.push(DocSnapshot {
+                rev: doc.rev,
+                timestamp_ms: now_ms(),
+                source: source.to_string(),
+                title: doc.meta.title.clone(),
+                block_count: doc.blocks.len(),
+                doc: doc.clone(),
+                diff,
+            });
+            if hist.len() > MAX_HISTORY_SNAPSHOTS {
+                let overflow = hist.len() - MAX_HISTORY_SNAPSHOTS;
+                hist.drain(0..overflow);
+            }
+        }
+    }
+
+    pub fn list_history(&self) -> Vec<DocSnapshotSummary> {
+        let doc_id = self.snapshot().doc.doc_id;
+        self.history
+            .read()
+            .map(|h| {
+                h.iter()
+                    .rev()
+                    .filter(|s| s.doc.doc_id == doc_id)
+                    .map(|s| DocSnapshotSummary {
+                        rev: s.rev,
+                        timestamp_ms: s.timestamp_ms,
+                        source: s.source.clone(),
+                        title: s.title.clone(),
+                        block_count: s.block_count,
+                        added_count: s.diff.added_count,
+                        removed_count: s.diff.removed_count,
+                        modified_count: s.diff.modified_count,
+                        diff_summary: format_diff_summary(&s.diff),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn get_snapshot_diff(&self, target_rev: u64) -> Result<DocDiff, DocError> {
+        let doc_id = self.snapshot().doc.doc_id;
+        let hist = self.history.read().expect("history lock poisoned");
+        hist.iter()
+            .rev()
+            .find(|s| s.rev == target_rev && s.doc.doc_id == doc_id)
+            .map(|s| s.diff.clone())
+            .ok_or_else(|| DocError::NotFound(format!("未找到版本快照 rev={target_rev}")))
+    }
+
+    pub fn restore_snapshot(&self, target_rev: u64) -> Result<SharedDocState, DocError> {
+        let doc_id = self.snapshot().doc.doc_id;
+        let target_doc = {
+            let hist = self.history.read().expect("history lock poisoned");
+            hist.iter()
+                .rev()
+                .find(|s| s.rev == target_rev && s.doc.doc_id == doc_id)
+                .map(|s| s.doc.clone())
+                .ok_or_else(|| DocError::NotFound(format!("未找到版本快照 rev={target_rev}")))?
+        };
+        self.replace_from_agent(target_doc, None, &format!("restore-rev-{target_rev}"))
+    }
+
+    pub fn set_external_change_callback(&self, cb: DocChangeCallback) {
+        if let Ok(mut guard) = self.on_external_change.write() {
+            *guard = Some(cb);
+        }
+    }
+
+    pub fn snapshot(&self) -> SharedDocState {
+        self.inner.read().expect("DocumentStore lock poisoned").clone()
+    }
+
+    fn open_from_agent(&self, mut doc: Document, path: String) -> Result<SharedDocState, DocError> {
+        canonicalize_document(&mut doc);
+        validate_document(&doc).map_err(DocError::validation)?;
+        let updated = {
+            let mut guard = self.inner.write().expect("DocumentStore lock poisoned");
+            guard.doc = doc;
+            guard.path = path;
+            guard.clone()
+        };
+        self.push_snapshot(&updated.doc, "agent-open");
+        if let Ok(cb) = self.on_external_change.read() {
+            if let Some(cb) = cb.as_ref() { cb(updated.doc.clone(), updated.path.clone(), "agent-open".into()); }
+        }
+        Ok(updated)
+    }
+
+    fn save_as_from_agent(&self, path: String, overwrite: bool, base_rev: u64) -> Result<SharedDocState, DocError> {
+        let updated = {
+            let mut guard = self.inner.write().expect("DocumentStore lock poisoned");
+            if guard.doc.rev != base_rev { return Err(DocError::Conflict { expected_rev: base_rev, current_rev: guard.doc.rev }); }
+            if path.trim().is_empty() { return Err(DocError::Render("保存路径不能为空".into())); }
+            if Path::new(&path).exists() && !overwrite { return Err(DocError::Render("目标文件已存在；请指定 overwrite=true".into())); }
+            let text = export_json(&guard.doc, true)?;
+            atomic_write(Path::new(&path), text.as_bytes())?;
+            guard.path = path;
+            guard.clone()
+        };
+        if let Ok(cb) = self.on_external_change.read() {
+            if let Some(cb) = cb.as_ref() { cb(updated.doc.clone(), updated.path.clone(), "agent-save-as".into()); }
+        }
+        Ok(updated)
+    }
+
+    /// 桌面端打开或保存文档时同步更新共享状态（可选择是否写盘）。
+    pub fn set_from_ui(
+        &self,
+        mut doc: Document,
+        path: String,
+        persist: bool,
+    ) -> Result<u64, DocError> {
+        canonicalize_document(&mut doc);
+        validate_document(&doc).map_err(DocError::validation)?;
+        let mut guard = self.inner.write().expect("DocumentStore lock poisoned");
+        let same_document = guard.path == path && guard.doc.doc_id == doc.doc_id;
+        if same_document && (guard.doc.rev > doc.rev || (guard.doc.rev == doc.rev && guard.doc != doc)) {
+            return Err(DocError::Conflict { expected_rev: doc.rev, current_rev: guard.doc.rev });
+        }
+        if persist && !path.trim().is_empty() {
+            let text = export_json(&doc, true)?;
+            atomic_write(Path::new(&path), text.as_bytes())?;
+        }
+        let rev = doc.rev;
+        guard.doc = doc.clone();
+        guard.path = path;
+        drop(guard);
+        self.push_snapshot(&doc, "ui");
+        Ok(rev)
+    }
+
+    /// Switch the agent's active tab only if its on-disk baseline is still current.
+    pub fn activate_ui_document(&self, mut doc: Document, path: String, base: Option<Document>) -> Result<u64, DocError> {
+        canonicalize_document(&mut doc);
+        validate_document(&doc).map_err(DocError::validation)?;
+        let mut guard = self.inner.write().expect("DocumentStore lock poisoned");
+        if !path.is_empty() {
+            let disk: Document = serde_json::from_slice(&fs::read(&path)?)?;
+            let expected = base.as_ref().unwrap_or(&doc);
+            if !disk_matches_baseline(&disk, expected) {
+                return Err(DocError::Conflict { expected_rev: expected.rev, current_rev: disk.rev });
+            }
+        }
+        if guard.path == path && guard.doc.doc_id == doc.doc_id &&
+            (guard.doc.rev > doc.rev || (guard.doc.rev == doc.rev && guard.doc != doc)) {
+            return Err(DocError::Conflict { expected_rev: doc.rev, current_rev: guard.doc.rev });
+        }
+        let rev = doc.rev;
+        guard.doc = doc.clone();
+        guard.path = path;
+        drop(guard);
+        self.push_snapshot(&doc, "ui");
+        Ok(rev)
+    }
+
+    /// Save a tab without changing which document the agent is editing.
+    pub fn save_ui_document(&self, mut doc: Document, path: String, base: Option<Document>) -> Result<u64, DocError> {
+        canonicalize_document(&mut doc);
+        validate_document(&doc).map_err(DocError::validation)?;
+        let mut guard = self.inner.write().expect("DocumentStore lock poisoned");
+        if base.is_none() && Path::new(&path).exists() {
+            return Err(DocError::Render("保存已有文档时必须提供磁盘基线".into()));
+        }
+        if let Some(base) = base {
+            let disk: Document = serde_json::from_slice(&fs::read(&path)?)?;
+            if !disk_matches_baseline(&disk, &base) {
+                return Err(DocError::Conflict { expected_rev: base.rev, current_rev: disk.rev });
+            }
+        }
+        let active = !path.is_empty() && guard.path == path && guard.doc.doc_id == doc.doc_id;
+        if active && (guard.doc.rev > doc.rev || (guard.doc.rev == doc.rev && guard.doc != doc)) {
+            return Err(DocError::Conflict { expected_rev: doc.rev, current_rev: guard.doc.rev });
+        }
+        let text = export_json(&doc, true)?;
+        atomic_write(Path::new(&path), text.as_bytes())?;
+        if active {
+            guard.doc = doc.clone();
+        }
+        drop(guard);
+        if active { self.push_snapshot(&doc, "ui"); }
+        Ok(doc.rev)
+    }
+
+    /// AI Agent 局部精准修改：事务应用 Patch、写回磁盘、广播通知桌面端。
+    pub fn apply_agent_patch(
+        &self,
+        base_rev: Option<u64>,
+        ops: Vec<DocPatchOp>,
+        source: &str,
+    ) -> Result<SharedDocState, DocError> {
+        let updated = {
+            let mut guard = self.inner.write().expect("DocumentStore lock poisoned");
+            if let Some(locked_arr) = guard
+                .doc
+                .meta
+                .custom
+                .get("locked_blocks")
+                .and_then(|v| v.as_array())
+            {
+                let locked_ids: Vec<&str> =
+                    locked_arr.iter().filter_map(|v| v.as_str()).collect();
+                for op in &ops {
+                    let target_id = match op {
+                        DocPatchOp::UpdateBlock { block_id, .. }
+                        | DocPatchOp::DeleteBlock { block_id } => Some(block_id.as_str()),
+                        _ => None,
+                    };
+                    if let Some(id) = target_id {
+                        if locked_ids.contains(&id) {
+                            return Err(DocError::Render(format!(
+                                "Block '{id}' 已被人类锁定，禁止 Agent 修改"
+                            )));
+                        }
+                    }
+                }
+            }
+            let mut candidate = guard.doc.clone();
+            apply_patch(&mut candidate, base_rev, ops)?;
+            if !guard.path.trim().is_empty() {
+                let text = export_json(&candidate, true)?;
+                atomic_write(Path::new(&guard.path), text.as_bytes())?;
+            }
+            guard.doc = candidate;
+            guard.clone()
+        };
+        self.push_snapshot(&updated.doc, source);
+
+        if let Ok(cb_guard) = self.on_external_change.read() {
+            if let Some(cb) = cb_guard.as_ref() {
+                cb(updated.doc.clone(), updated.path.clone(), source.to_string());
+            }
+        }
+        Ok(updated)
+    }
+
+    /// AI Agent 整篇替换文档（可选 base_rev 乐观锁）。
+    pub fn replace_from_agent(
+        &self,
+        mut doc: Document,
+        base_rev: Option<u64>,
+        source: &str,
+    ) -> Result<SharedDocState, DocError> {
+        canonicalize_document(&mut doc);
+        validate_document(&doc).map_err(DocError::validation)?;
+
+        let updated = {
+            let mut guard = self.inner.write().expect("DocumentStore lock poisoned");
+            if let Some(expected) = base_rev {
+                if expected != guard.doc.rev {
+                    return Err(DocError::Conflict {
+                        expected_rev: expected,
+                        current_rev: guard.doc.rev,
+                    });
+                }
+            }
+            doc.rev = guard.doc.rev.saturating_add(1);
+            if !guard.path.trim().is_empty() {
+                let text = export_json(&doc, true)?;
+                atomic_write(Path::new(&guard.path), text.as_bytes())?;
+            }
+            guard.doc = doc;
+            guard.clone()
+        };
+        self.push_snapshot(&updated.doc, source);
+
+        if let Ok(cb_guard) = self.on_external_change.read() {
+            if let Some(cb) = cb_guard.as_ref() {
+                cb(updated.doc.clone(), updated.path.clone(), source.to_string());
+            }
+        }
+        Ok(updated)
+    }
+
+    pub fn export_to_path(
+        &self,
+        format: &str,
+        output_path: &Path,
+        base_dir: &Path,
+    ) -> Result<usize, DocError> {
+        let state = self.snapshot();
+        export_document_to_path(&state.doc, format, output_path, base_dir)
+    }
+}
+
+fn export_document_to_path(doc: &Document, format: &str, output_path: &Path, base_dir: &Path) -> Result<usize, DocError> {
+        let bytes: Vec<u8> = match format {
+            "json" => export_json(doc, true)?.into_bytes(),
+            "html" => render_html(
+                doc,
+                &HtmlRenderOptions {
+                    mode: HtmlMode::Standalone,
+                    embed_images: true,
+                    base_dir: Some(base_dir.to_path_buf()),
+                    theme: ThemeTokens::default_cn(),
+                    ..Default::default()
+                },
+            )?
+            .into_bytes(),
+            "docx" => render_docx(
+                doc,
+                &DocxRenderOptions {
+                    base_dir: Some(base_dir.to_path_buf()),
+                    theme: ThemeTokens::default_cn(),
+                    ..Default::default()
+                },
+            )?,
+            other => return Err(DocError::Render(format!("不支持的导出格式: {other}"))),
+        };
+        if let Some(parent) = output_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let len = bytes.len();
+        atomic_write(output_path, &bytes)?;
+        Ok(len)
+}
+
+#[derive(Clone)]
+struct ApiAppState {
+    store: DocumentStore,
+    base_dir: PathBuf,
+    plugins: Arc<PluginHost>,
+}
+
+fn document_base_dir(path: &str, fallback: &Path) -> PathBuf {
+    Path::new(path).parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(fallback).to_path_buf()
+}
+
+#[derive(Serialize)]
+struct OutlineBlockItem {
+    id: String,
+    #[serde(rename = "type")]
+    block_type: &'static str,
+    preview: String,
+}
+
+fn inlines_preview(inlines: &[Inline]) -> String {
+    let mut s = String::new();
+    for i in inlines {
+        match i {
+            Inline::Text { text, .. } => s.push_str(text),
+            Inline::LineBreak => s.push(' '),
+        }
+    }
+    s.chars().take(80).collect()
+}
+
+fn block_summary(block: &Block) -> OutlineBlockItem {
+    let (block_type, preview) = match &block.kind {
+        BlockKind::Heading { level, inlines } => {
+            ("heading", format!("H{level}: {}", inlines_preview(inlines)))
+        }
+        BlockKind::Paragraph { inlines, .. } => ("paragraph", inlines_preview(inlines)),
+        BlockKind::List { items, .. } => ("list", format!("{} 项", items.len())),
+        BlockKind::Quote { inlines, .. } => ("quote", inlines_preview(inlines)),
+        BlockKind::Callout { title, .. } => ("callout", title.clone().unwrap_or_default()),
+        BlockKind::CodeBlock { language, .. } => {
+            ("code_block", language.clone().unwrap_or_else(|| "code".into()))
+        }
+        BlockKind::Table { rows, .. } => ("table", format!("{} 行", rows.len())),
+        BlockKind::Image { src, .. } => ("image", src.clone()),
+        BlockKind::Divider => ("divider", "---".to_string()),
+        BlockKind::PageBreak => ("page_break", "分页符".to_string()),
+        BlockKind::Toc { title, .. } => ("toc", title.clone().unwrap_or_else(|| "目录".into())),
+        BlockKind::Grid { columns } => ("grid", format!("{} 栏布局", columns.len())),
+    };
+    OutlineBlockItem {
+        id: block.id.clone(),
+        block_type,
+        preview,
+    }
+}
+
+fn error_response(err: DocError) -> Response {
+    let status = match &err {
+        DocError::Conflict { .. } => StatusCode::CONFLICT,
+        DocError::NotFound(_) => StatusCode::NOT_FOUND,
+        DocError::Validation(_) | DocError::Json(_) => StatusCode::BAD_REQUEST,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    (status, Json(json!({ "error": err.to_string() }))).into_response()
+}
+
+async fn health_handler(State(state): State<ApiAppState>) -> impl IntoResponse {
+    let snap = state.store.snapshot();
+    Json(json!({
+        "status": "ok",
+        "rev": snap.doc.rev,
+        "doc_path": snap.path,
+        "endpoints": {
+            "rest": "/api/doc",
+            "outline": "/api/doc/outline",
+            "patch": "/api/doc/patch",
+            "export": "/api/doc/export",
+            "mcp": "/mcp"
+        }
+    }))
+}
+
+async fn get_doc_handler(State(state): State<ApiAppState>) -> impl IntoResponse {
+    Json(state.store.snapshot())
+}
+
+async fn get_outline_handler(State(state): State<ApiAppState>) -> impl IntoResponse {
+    let snap = state.store.snapshot();
+    let blocks: Vec<OutlineBlockItem> = snap.doc.blocks.iter().map(block_summary).collect();
+    Json(json!({
+        "rev": snap.doc.rev,
+        "title": snap.doc.meta.title,
+        "path": snap.path,
+        "blocks": blocks
+    }))
+}
+
+#[derive(Deserialize)]
+struct PatchRequest {
+    #[serde(default)]
+    base_rev: Option<u64>,
+    ops: Vec<DocPatchOp>,
+}
+
+async fn patch_doc_handler(
+    State(state): State<ApiAppState>,
+    Json(req): Json<PatchRequest>,
+) -> Response {
+    match state
+        .store
+        .apply_agent_patch(req.base_rev, req.ops, "agent-rest")
+    {
+        Ok(updated) => Json(json!({
+            "rev": updated.doc.rev,
+            "path": updated.path,
+            "doc": updated.doc
+        }))
+        .into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct ReplaceDocRequest {
+    #[serde(default)]
+    base_rev: Option<u64>,
+    doc: Document,
+}
+
+async fn replace_doc_handler(
+    State(state): State<ApiAppState>,
+    Json(req): Json<ReplaceDocRequest>,
+) -> Response {
+    match state
+        .store
+        .replace_from_agent(req.doc, req.base_rev, "agent-rest")
+    {
+        Ok(updated) => Json(json!({
+            "rev": updated.doc.rev,
+            "path": updated.path,
+            "doc": updated.doc
+        }))
+        .into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct ExportRequest {
+    format: String,
+    output_path: String,
+}
+
+async fn export_doc_handler(
+    State(state): State<ApiAppState>,
+    Json(req): Json<ExportRequest>,
+) -> Response {
+    let out_path = PathBuf::from(&req.output_path);
+    let mut snap = state.store.snapshot();
+    if let Err(e) = state.plugins.run_before_export(&mut snap.doc, &req.format) {
+        return error_response(e);
+    }
+    let base = document_base_dir(&snap.path, &state.base_dir);
+    match export_document_to_path(&snap.doc, &req.format, &out_path, &base) {
+        Ok(bytes) => Json(json!({
+            "path": out_path.to_string_lossy(),
+            "bytes": bytes
+        }))
+        .into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
+async fn list_plugins_handler(State(state): State<ApiAppState>) -> impl IntoResponse {
+    Json(json!({ "plugins": state.plugins.list_plugins() }))
+}
+
+async fn lint_plugins_handler(State(state): State<ApiAppState>) -> impl IntoResponse {
+    let snap = state.store.snapshot();
+    let diagnostics = state.plugins.run_lint_all(&snap.doc);
+    Json(json!({
+        "rev": snap.doc.rev,
+        "count": diagnostics.len(),
+        "diagnostics": diagnostics
+    }))
+}
+
+async fn history_handler(State(state): State<ApiAppState>) -> impl IntoResponse {
+    Json(json!({ "snapshots": state.store.list_history() }))
+}
+
+async fn history_diff_handler(
+    State(state): State<ApiAppState>,
+    AxumPath(rev): AxumPath<u64>,
+) -> Response {
+    match state.store.get_snapshot_diff(rev) {
+        Ok(diff) => Json(diff).into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct LarkImportReq {
+    url: String,
+}
+
+async fn lark_import_handler(
+    State(state): State<ApiAppState>,
+    Json(req): Json<LarkImportReq>,
+) -> Response {
+    match fetch_document_from_lark(&req.url, &state.base_dir) {
+        Ok(fetched) => {
+            let safe_id: String = fetched
+                .document_id
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                .collect();
+            let file_stem = if safe_id.is_empty() {
+                "lark-import".to_string()
+            } else {
+                safe_id
+            };
+            let import_path = state.base_dir.join(format!("target/imports/{file_stem}.json"));
+            if let Some(parent) = import_path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let path_str = import_path.to_string_lossy().into_owned();
+            if let Err(e) = state.store.set_from_ui(fetched.doc.clone(), path_str.clone(), true) {
+                return error_response(e);
+            }
+            Json(json!({
+                "document_id": fetched.document_id,
+                "url": fetched.url,
+                "path": path_str,
+                "warnings": fetched.warnings,
+                "doc": fetched.doc
+            }))
+            .into_response()
+        }
+        Err(e) => error_response(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct LarkSyncReq {
+    #[serde(default)]
+    force_create: bool,
+}
+
+async fn lark_sync_handler(
+    State(state): State<ApiAppState>,
+    body: Option<Json<LarkSyncReq>>,
+) -> Response {
+    let force_create = body.map(|b| b.force_create).unwrap_or(false);
+    let snap = state.store.snapshot();
+    let mut doc = snap.doc;
+    match sync_document_to_lark(&mut doc, &state.base_dir, force_create) {
+        Ok(res) => {
+            let _ = state.store.replace_from_agent(doc, None, "lark-sync");
+            Json(res).into_response()
+        }
+        Err(e) => error_response(e),
+    }
+}
+
+// ==================== MCP JSON-RPC 2.0 over HTTP ====================
+
+#[derive(Deserialize)]
+struct McpRequest {
+    #[allow(dead_code)]
+    jsonrpc: Option<String>,
+    #[serde(default)]
+    id: Option<Value>,
+    method: String,
+    #[serde(default)]
+    params: Value,
+}
+
+fn mcp_ok(id: Value, result: Value) -> Response {
+    Json(json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": result
+    }))
+    .into_response()
+}
+
+fn mcp_err(id: Value, code: i32, message: impl Into<String>) -> Response {
+    Json(json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": code,
+            "message": message.into()
+        }
+    }))
+    .into_response()
+}
+
+fn mcp_tools_list() -> Value {
+    json!({
+        "tools": [
+            {
+                "name": "get_document",
+                "description": "获取当前工作台正在编辑的完整结构化文档 JSON（含 rev 与文件路径）",
+                "inputSchema": { "type": "object", "properties": {} }
+            },
+            {
+                "name": "get_outline",
+                "description": "获取当前文档的块级大纲（每个块的 block_id、类型与内容摘要），便于精准局部修改",
+                "inputSchema": { "type": "object", "properties": {} }
+            },
+            {
+                "name": "patch_document",
+                "description": "以乐观锁方式对文档执行局部原子修改（UpdateMeta / UpdateBlock / InsertBlockAfter / AppendBlock / DeleteBlock），修改后自动落盘并实时同步到桌面端界面",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "base_rev": { "type": "integer", "description": "可选：期望的当前文档版本号，防止覆盖人类刚做出的修改" },
+                        "ops": { "type": "array", "items": { "type": "object" } }
+                    },
+                    "required": ["ops"]
+                }
+            },
+            {
+                "name": "replace_document",
+                "description": "整体替换当前文档内容并同步到桌面端界面",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "base_rev": { "type": "integer" },
+                        "doc": { "type": "object" }
+                    },
+                    "required": ["doc"]
+                }
+            },
+            {
+                "name": "export_document",
+                "description": "将当前文档导出为 html、docx 或 json 到指定路径",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "format": { "type": "string", "enum": ["html", "docx", "json"] },
+                        "output_path": { "type": "string" }
+                    },
+                    "required": ["format", "output_path"]
+                }
+            },
+            {
+                "name": "run_plugins_lint",
+                "description": "运行已挂载的质检插件，返回当前文档的排版与结构诊断列表",
+                "inputSchema": { "type": "object", "properties": {} }
+            },
+            {
+                "name": "sync_to_lark",
+                "description": "将当前文档编译为飞书原生 XML 并通过 lark-cli 自动创建或更新飞书云文档",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "force_create": { "type": "boolean" }
+                    }
+                }
+            },
+            {"name":"new_document", "description":"新建空白文档并在工作台打开新标签", "inputSchema":{"type":"object","properties":{"title":{"type":"string"}}}},
+            {"name":"open_document", "description":"按本地路径打开 JSON 文档并切换工作台标签", "inputSchema":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}},
+            {"name":"save_document_as", "description":"将当前文档保存为指定 JSON 路径；已有文件默认不覆盖", "inputSchema":{"type":"object","properties":{"path":{"type":"string"},"base_rev":{"type":"integer"},"overwrite":{"type":"boolean"}},"required":["path","base_rev"]}},
+            {"name":"list_templates", "description":"列出可用的文档结构模板", "inputSchema":{"type":"object","properties":{}}},
+            {"name":"get_document_schema", "description":"获取统一文档模型的 JSON Schema，用于构造和编辑文档", "inputSchema":{"type":"object","properties":{}}},
+            {"name":"create_from_template", "description":"从模板创建文档并打开新标签", "inputSchema":{"type":"object","properties":{"template_id":{"type":"string"}},"required":["template_id"]}},
+            {"name":"list_history", "description":"列出当前工作台的本地历史快照", "inputSchema":{"type":"object","properties":{}}},
+            {"name":"get_history_diff", "description":"读取本地历史快照的差异", "inputSchema":{"type":"object","properties":{"rev":{"type":"integer"}},"required":["rev"]}},
+            {"name":"restore_history", "description":"恢复本地历史快照并同步界面", "inputSchema":{"type":"object","properties":{"rev":{"type":"integer"}},"required":["rev"]}},
+            {"name":"list_plugins", "description":"列出文档插件", "inputSchema":{"type":"object","properties":{}}},
+            {"name":"import_from_lark", "description":"从飞书链接导入文档并在工作台打开", "inputSchema":{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}},
+            {"name":"search_lark_documents", "description":"搜索飞书云文档", "inputSchema":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}},
+            {"name":"list_lark_history", "description":"查询飞书云文档历史版本", "inputSchema":{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}},
+            {"name":"revert_lark_history", "description":"回滚飞书云文档到指定历史版本，并重新导入到新标签", "inputSchema":{"type":"object","properties":{"url":{"type":"string"},"history_version_id":{"type":"string"}},"required":["url","history_version_id"]}},
+            {"name":"preview_document", "description":"返回当前文档的 HTML 预览", "inputSchema":{"type":"object","properties":{}}},
+            {"name":"list_recent_documents", "description":"列出工作台最近打开的本地文档", "inputSchema":{"type":"object","properties":{}}},
+            {"name":"remove_recent_document", "description":"从最近文档列表移除路径（不删除文件）", "inputSchema":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}},
+            {"name":"list_tabs", "description":"列出工作台窗口、标签及当前选中标签", "inputSchema":{"type":"object","properties":{}}},
+            {"name":"select_tab", "description":"切换到指定工作台标签并等待界面确认", "inputSchema":{"type":"object","properties":{"window":{"type":"string"},"tab_id":{"type":"string"}},"required":["window","tab_id"]}},
+            {"name":"close_tab", "description":"关闭指定标签并等待保存和界面确认；不会自动放弃未保存文档", "inputSchema":{"type":"object","properties":{"window":{"type":"string"},"tab_id":{"type":"string"}},"required":["window","tab_id"]}}
+        ]
+    })
+}
+
+fn execute_mcp_tool(state: &ApiAppState, name: &str, args: Value) -> Result<Value, DocError> {
+    match name {
+        "list_tabs" => {
+            let windows: Vec<WorkspaceWindow> = state.store.workspace.read().map(|w| w.values().cloned().collect()).unwrap_or_default();
+            Ok(serde_json::to_value(windows)?)
+        }
+        "select_tab" | "close_tab" => {
+            let window = args.get("window").and_then(Value::as_str).ok_or_else(|| DocError::Render("缺少 window".into()))?;
+            let tab_id = args.get("tab_id").and_then(Value::as_str).ok_or_else(|| DocError::Render("缺少 tab_id".into()))?;
+            state.store.workspace_command(window, tab_id, name)
+        }
+        "new_document" => {
+            let title = args.get("title").and_then(Value::as_str).unwrap_or("未命名文档");
+            let doc = Document { schema_version: CURRENT_SCHEMA_VERSION.into(), doc_id: String::new(), rev: 1,
+                meta: DocumentMeta { title: title.into(), ..Default::default() }, blocks: Vec::new() };
+            Ok(serde_json::to_value(state.store.open_from_agent(doc, String::new())?)?)
+        }
+        "open_document" => {
+            let path = args.get("path").and_then(Value::as_str).ok_or_else(|| DocError::Render("缺少 path".into()))?;
+            let doc: Document = serde_json::from_slice(&fs::read(path)?)?;
+            Ok(serde_json::to_value(state.store.open_from_agent(doc, path.into())?)?)
+        }
+        "save_document_as" => {
+            let path = args.get("path").and_then(Value::as_str).ok_or_else(|| DocError::Render("缺少 path".into()))?;
+            let rev = args.get("base_rev").and_then(Value::as_u64).ok_or_else(|| DocError::Render("缺少 base_rev".into()))?;
+            let overwrite = args.get("overwrite").and_then(Value::as_bool).unwrap_or(false);
+            Ok(serde_json::to_value(state.store.save_as_from_agent(path.into(), overwrite, rev)?)?)
+        }
+        "list_templates" => Ok(serde_json::to_value(list_structural_templates())?),
+        "get_document_schema" => Ok(generate_json_schema()),
+        "create_from_template" => {
+            let id = args.get("template_id").and_then(Value::as_str).ok_or_else(|| DocError::Render("缺少 template_id".into()))?;
+            let doc = build_structural_template(id).ok_or_else(|| DocError::NotFound(format!("未找到模板: {id}")))?;
+            Ok(serde_json::to_value(state.store.open_from_agent(doc, String::new())?)?)
+        }
+        "list_history" => Ok(serde_json::to_value(state.store.list_history())?),
+        "get_history_diff" => {
+            let rev = args.get("rev").and_then(Value::as_u64).ok_or_else(|| DocError::Render("缺少 rev".into()))?;
+            Ok(serde_json::to_value(state.store.get_snapshot_diff(rev)?)?)
+        }
+        "restore_history" => {
+            let rev = args.get("rev").and_then(Value::as_u64).ok_or_else(|| DocError::Render("缺少 rev".into()))?;
+            Ok(serde_json::to_value(state.store.restore_snapshot(rev)?)?)
+        }
+        "list_plugins" => Ok(serde_json::to_value(state.plugins.list_plugins())?),
+        "list_recent_documents" => {
+            let path = state.base_dir.join("target/recent-docs.json");
+            match fs::read(path) {
+                Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(json!([])),
+                Err(e) => Err(e.into()),
+            }
+        }
+        "remove_recent_document" => {
+            let remove = args.get("path").and_then(Value::as_str).ok_or_else(|| DocError::Render("缺少 path".into()))?;
+            let path = state.base_dir.join("target/recent-docs.json");
+            let mut entries: Vec<Value> = match fs::read(&path) {
+                Ok(bytes) => serde_json::from_slice(&bytes)?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                Err(e) => return Err(e.into()),
+            };
+            entries.retain(|entry| !entry.get("path").and_then(Value::as_str).map(|p| p.eq_ignore_ascii_case(remove)).unwrap_or(false));
+            if let Some(parent) = path.parent() { fs::create_dir_all(parent)?; }
+            atomic_write(&path, &serde_json::to_vec_pretty(&entries)?)?;
+            Ok(serde_json::to_value(entries)?)
+        }
+        "import_from_lark" => {
+            let url = args.get("url").and_then(Value::as_str).ok_or_else(|| DocError::Render("缺少 url".into()))?;
+            let fetched = fetch_document_from_lark(url, &state.base_dir)?;
+            let updated = state.store.open_from_agent(fetched.doc, String::new())?;
+            Ok(json!({"document_id": fetched.document_id, "url": fetched.url, "warnings": fetched.warnings, "state": updated}))
+        }
+        "search_lark_documents" => {
+            let query = args.get("query").and_then(Value::as_str).ok_or_else(|| DocError::Render("缺少 query".into()))?;
+            Ok(serde_json::to_value(search_lark_docs(query)?)?)
+        }
+        "list_lark_history" => {
+            let url = args.get("url").and_then(Value::as_str).ok_or_else(|| DocError::Render("缺少 url".into()))?;
+            Ok(serde_json::to_value(list_lark_history(url)?)?)
+        }
+        "revert_lark_history" => {
+            let url = args.get("url").and_then(Value::as_str).ok_or_else(|| DocError::Render("缺少 url".into()))?;
+            let version = args.get("history_version_id").and_then(Value::as_str).ok_or_else(|| DocError::Render("缺少 history_version_id".into()))?;
+            let result = revert_lark_history(url, version)?;
+            match fetch_document_from_lark(url, &state.base_dir) {
+                Ok(fetched) => {
+                    let opened = state.store.open_from_agent(fetched.doc, String::new())?;
+                    Ok(json!({"result": result, "state": opened, "warnings": fetched.warnings}))
+                }
+                Err(error) => Ok(json!({"result": result, "local_import_error": error.to_string()})),
+            }
+        }
+        "preview_document" => {
+            let snap = state.store.snapshot();
+            let html = render_html(&snap.doc, &HtmlRenderOptions { mode: HtmlMode::Standalone, embed_images: true,
+                base_dir: Some(document_base_dir(&snap.path, &state.base_dir)), theme: ThemeTokens::default_cn(), ..Default::default() })?;
+            Ok(json!({"html": html, "rev": snap.doc.rev}))
+        }
+        "get_document" => Ok(serde_json::to_value(state.store.snapshot())?),
+        "get_outline" => {
+            let snap = state.store.snapshot();
+            let blocks: Vec<OutlineBlockItem> = snap.doc.blocks.iter().map(block_summary).collect();
+            Ok(json!({
+                "rev": snap.doc.rev,
+                "title": snap.doc.meta.title,
+                "path": snap.path,
+                "blocks": blocks
+            }))
+        }
+        "patch_document" => {
+            let base_rev = args.get("base_rev").and_then(|v| v.as_u64());
+            let ops_val = args.get("ops").cloned().unwrap_or_else(|| json!([]));
+            let ops: Vec<DocPatchOp> = serde_json::from_value(ops_val)?;
+            let updated = state.store.apply_agent_patch(base_rev, ops, "agent-mcp")?;
+            Ok(json!({
+                "rev": updated.doc.rev,
+                "path": updated.path,
+                "block_count": updated.doc.blocks.len()
+            }))
+        }
+        "replace_document" => {
+            let base_rev = args.get("base_rev").and_then(|v| v.as_u64());
+            let doc_val = args.get("doc").cloned().unwrap_or(Value::Null);
+            let doc: Document = serde_json::from_value(doc_val)?;
+            let updated = state.store.replace_from_agent(doc, base_rev, "agent-mcp")?;
+            Ok(json!({
+                "rev": updated.doc.rev,
+                "path": updated.path
+            }))
+        }
+        "export_document" => {
+            let format = args
+                .get("format")
+                .and_then(|v| v.as_str())
+                .unwrap_or("docx");
+            let output_path = args
+                .get("output_path")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| DocError::Render("缺少 output_path 参数".to_string()))?;
+            let snap = state.store.snapshot();
+            let mut doc = snap.doc;
+            state.plugins.run_before_export(&mut doc, format)?;
+            let base = document_base_dir(&snap.path, &state.base_dir);
+            let bytes = export_document_to_path(&doc, format, Path::new(output_path), &base)?;
+            Ok(json!({ "path": output_path, "bytes": bytes }))
+        }
+        "run_plugins_lint" => {
+            let snap = state.store.snapshot();
+            let diags = state.plugins.run_lint_all(&snap.doc);
+            Ok(json!({ "count": diags.len(), "diagnostics": diags }))
+        }
+        "sync_to_lark" => {
+            let force_create = args
+                .get("force_create")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let snap = state.store.snapshot();
+            let rev = snap.doc.rev;
+            let mut doc = snap.doc;
+            let res = sync_document_to_lark(&mut doc, &state.base_dir, force_create)?;
+            let update = state.store.replace_from_agent(doc, Some(rev), "lark-sync");
+            let mut value = serde_json::to_value(res)?;
+            if let Err(error) = update { value["local_sync_error"] = json!(error.to_string()); }
+            Ok(value)
+        }
+        unknown => Err(DocError::NotFound(format!("未知工具: {unknown}"))),
+    }
+}
+
+async fn mcp_handler(State(state): State<ApiAppState>, Json(req): Json<McpRequest>) -> Response {
+    let Some(id) = req.id else {
+        // Notification（如 notifications/initialized）无 id
+        return StatusCode::ACCEPTED.into_response();
+    };
+
+    match req.method.as_str() {
+        "initialize" => mcp_ok(
+            id,
+            json!({
+                "protocolVersion": "2024-11-05",
+                "capabilities": { "tools": {} },
+                "serverInfo": {
+                    "name": "json2docx-desktop",
+                    "version": env!("CARGO_PKG_VERSION")
+                }
+            }),
+        ),
+        "tools/list" => mcp_ok(id, mcp_tools_list()),
+        "tools/call" => {
+            let name = req.params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let args = req
+                .params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+
+            match execute_mcp_tool(&state, name, args) {
+                Ok(val) => {
+                    let text = serde_json::to_string_pretty(&val).unwrap_or_default();
+                    mcp_ok(
+                        id,
+                        json!({
+                            "content": [{ "type": "text", "text": text }],
+                            "isError": false
+                        }),
+                    )
+                }
+                Err(DocError::NotFound(msg)) => mcp_err(id, -32601, msg),
+                Err(e) => mcp_ok(
+                    id,
+                    json!({
+                        "content": [{ "type": "text", "text": e.to_string() }],
+                        "isError": true
+                    }),
+                ),
+            }
+        }
+        other => mcp_err(id, -32601, format!("不支持的 MCP 方法: {other}")),
+    }
+}
+
+async fn agent_tool_handler(State(state): State<ApiAppState>, AxumPath(name): AxumPath<String>, Json(args): Json<Value>) -> Response {
+    match execute_mcp_tool(&state, &name, args) {
+        Ok(value) => Json(value).into_response(),
+        Err(error) => error_response(error),
+    }
+}
+
+async fn agent_tools_handler() -> impl IntoResponse { Json(mcp_tools_list()) }
+
+pub fn default_plugin_host(base_dir: &Path) -> Arc<PluginHost> {
+    let mut host = PluginHost::with_builtins();
+    host.load_external_dir(&base_dir.join("plugins"));
+    Arc::new(host)
+}
+
+pub fn build_router(store: DocumentStore, base_dir: PathBuf) -> Router {
+    let plugins = default_plugin_host(&base_dir);
+    build_router_with_plugins(store, base_dir, plugins)
+}
+
+pub fn build_router_with_plugins(
+    store: DocumentStore,
+    base_dir: PathBuf,
+    plugins: Arc<PluginHost>,
+) -> Router {
+    let state = ApiAppState {
+        store: store.clone(),
+        base_dir,
+        plugins,
+    };
+    Router::new()
+        .route("/health", get(health_handler))
+        .route("/api/doc", get(get_doc_handler).put(replace_doc_handler))
+        .route("/api/doc/outline", get(get_outline_handler))
+        .route("/api/doc/history", get(history_handler))
+        .route("/api/doc/history/{rev}/diff", get(history_diff_handler))
+        .route("/api/doc/patch", post(patch_doc_handler))
+        .route("/api/doc/export", post(export_doc_handler))
+        .route("/api/plugins", get(list_plugins_handler))
+        .route("/api/plugins/lint", post(lint_plugins_handler))
+        .route("/api/plugins/lark/sync", post(lark_sync_handler))
+        .route("/api/plugins/lark/import", post(lark_import_handler))
+        .route("/api/tools", get(agent_tools_handler))
+        .route("/api/tools/{name}", post(agent_tool_handler))
+        .route("/mcp", post(mcp_handler))
+        .layer(middleware::from_fn_with_state(store, require_api_token))
+        .layer(middleware::from_fn(reject_browser_origins))
+        .with_state(state)
+}
+
+async fn require_api_token(State(store): State<DocumentStore>, request: Request, next: Next) -> Response {
+    let supplied = request.headers().get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .unwrap_or("");
+    let expected = store.api_token().as_bytes();
+    let bytes = supplied.as_bytes();
+    let equal = bytes.len() == expected.len() && bytes.iter().zip(expected).fold(0u8, |d, (a, b)| d | (a ^ b)) == 0;
+    if !equal { return (StatusCode::UNAUTHORIZED, "Bearer token required").into_response(); }
+    next.run(request).await
+}
+
+// The API is consumed by native clients. Reject browser-origin requests, including
+// simple GET/form requests that do not require a CORS preflight.
+async fn reject_browser_origins(request: Request, next: Next) -> Response {
+    if request.headers().contains_key(header::ORIGIN) {
+        return (StatusCode::FORBIDDEN, "Browser origins are not permitted").into_response();
+    }
+    next.run(request).await
+}
+
+/// 在 `127.0.0.1` 绑定首选端口（若被占用则顺延最多 20 个端口）并启动本地 HTTP + MCP 服务。
+pub async fn bind_local_listener(preferred_port: u16) -> Result<(TcpListener, u16), std::io::Error> {
+    for offset in 0..20u16 {
+        let port = preferred_port.saturating_add(offset);
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        if let Ok(listener) = TcpListener::bind(addr).await {
+            return Ok((listener, port));
+        }
+    }
+    let fallback = SocketAddr::from(([127, 0, 0, 1], 0));
+    let listener = TcpListener::bind(fallback).await?;
+    let port = listener.local_addr()?.port();
+    Ok((listener, port))
+}
+
+pub fn spawn_with_listener(
+    listener: TcpListener,
+    store: DocumentStore,
+    base_dir: PathBuf,
+) -> JoinHandle<()> {
+    let app = build_router(store, base_dir);
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use doc_core::{DocumentMeta, CURRENT_SCHEMA_VERSION};
+    use tower::ServiceExt;
+
+    fn make_store() -> DocumentStore {
+        let doc = Document {
+            schema_version: CURRENT_SCHEMA_VERSION.to_string(),
+            doc_id: "api-test-doc".to_string(),
+            rev: 1,
+            meta: DocumentMeta {
+                title: "API 协同测试".to_string(),
+                ..Default::default()
+            },
+            blocks: vec![Block::new(
+                "b1",
+                BlockKind::Heading {
+                    level: 1,
+                    inlines: vec![Inline::plain("第一章")],
+                },
+            )],
+        };
+        DocumentStore::new(doc, "")
+    }
+
+    #[tokio::test]
+    async fn browser_origins_are_rejected_but_native_clients_work() {
+        let store = make_store();
+        let auth = format!("Bearer {}", store.api_token());
+        let app = build_router(store, PathBuf::from("."));
+        let browser = app.clone().oneshot(Request::get("/api/doc")
+            .header("origin", "https://example.com").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(browser.status(), StatusCode::FORBIDDEN);
+        let denied = app.clone().oneshot(Request::get("/api/doc").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+        let wrong = app.clone().oneshot(Request::post("/api/doc/patch").header("authorization", "Bearer wrong").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
+        let native = app.oneshot(Request::get("/api/doc").header("authorization", auth).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(native.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn background_save_does_not_replace_active_document_and_conflicts_are_rejected() {
+        let store = make_store();
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("save-test-{}-{}.json", std::process::id(), now_ms()));
+        let path_str = path.to_string_lossy().to_string();
+        let mut other = store.snapshot().doc;
+        other.doc_id = "other-doc".into();
+        other.meta.title = "Background".into();
+        store.save_ui_document(other.clone(), path_str.clone(), None).unwrap();
+        assert_eq!(store.snapshot().doc.doc_id, "api-test-doc");
+        let active = store.snapshot().doc;
+        store.set_from_ui(active.clone(), path_str.clone(), false).unwrap();
+        let mut conflicting = active.clone();
+        conflicting.meta.title = "Conflicting edit".into();
+        assert!(matches!(store.save_ui_document(conflicting, path_str.clone(), Some(other)), Err(DocError::Conflict { .. })));
+        assert_eq!(store.snapshot().doc, active);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn stale_background_tab_cannot_overwrite_newer_disk_document() {
+        let store = make_store();
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("cas-test-{}-{}.json", std::process::id(), now_ms()));
+        let path_str = path.to_string_lossy().to_string();
+        let base = store.snapshot().doc;
+        atomic_write(&path, export_json(&base, true).unwrap().as_bytes()).unwrap();
+        let mut newer = base.clone();
+        newer.rev = 2;
+        newer.meta.title = "Agent".into();
+        store.save_ui_document(newer.clone(), path_str.clone(), Some(base.clone())).unwrap();
+        let mut stale = base.clone();
+        stale.rev = 50;
+        stale.meta.title = "Old tab".into();
+        assert!(matches!(store.activate_ui_document(stale.clone(), path_str.clone(), Some(base.clone())), Err(DocError::Conflict { .. })));
+        assert!(matches!(store.save_ui_document(stale, path_str, Some(base)), Err(DocError::Conflict { .. })));
+        let disk: Document = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(disk, newer);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn failed_atomic_replace_preserves_destination_and_removes_temporary_file() {
+        let parent = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("atomic-test-{}-{}", std::process::id(), now_ms()));
+        fs::create_dir(&parent).unwrap();
+        let destination = parent.join("existing-directory");
+        fs::create_dir(&destination).unwrap();
+        fs::write(destination.join("keep"), b"original").unwrap();
+        assert!(atomic_write(&destination, b"new").is_err());
+        assert_eq!(fs::read(destination.join("keep")).unwrap(), b"original");
+        assert_eq!(fs::read_dir(&parent).unwrap().count(), 1);
+        fs::remove_dir_all(parent).unwrap();
+    }
+
+    #[test]
+    fn simultaneous_tabs_with_same_baseline_cannot_both_commit() {
+        let store = make_store();
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("race-test-{}-{}.json", std::process::id(), now_ms()));
+        let base = store.snapshot().doc;
+        atomic_write(&path, export_json(&base, true).unwrap().as_bytes()).unwrap();
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let mut threads = Vec::new();
+        for title in ["tab A", "tab B"] {
+            let (store, base, path, barrier) = (store.clone(), base.clone(), path.clone(), barrier.clone());
+            threads.push(std::thread::spawn(move || {
+                let mut edited = base.clone();
+                edited.rev += 1;
+                edited.meta.title = title.into();
+                barrier.wait();
+                store.save_ui_document(edited, path.to_string_lossy().into_owned(), Some(base))
+            }));
+        }
+        let results: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+        assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+        assert_eq!(results.iter().filter(|r| matches!(r, Err(DocError::Conflict { .. }))).count(), 1);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn legacy_missing_ids_match_the_canonicalized_baseline() {
+        let mut disk = make_store().snapshot().doc;
+        disk.doc_id.clear();
+        disk.blocks[0].id.clear();
+        let mut base = disk.clone();
+        canonicalize_document(&mut base);
+        assert!(disk_matches_baseline(&disk, &base));
+        disk.meta.title = "changed externally".into();
+        assert!(!disk_matches_baseline(&disk, &base));
+    }
+
+    #[test]
+    fn workspace_commands_are_acknowledged_and_stale_registration_is_ignored() {
+        let store = make_store();
+        let tab = WorkspaceTab { id: "t1".into(), doc_id: "doc".into(), title: "Test".into(), path: String::new() };
+        store.register_workspace("main".into(), 2, "t1".into(), vec![tab]);
+        store.register_workspace("main".into(), 1, String::new(), vec![]);
+        assert_eq!(store.workspace.read().unwrap()["main"].tabs.len(), 1);
+        let responder = store.clone();
+        store.set_workspace_callback(Arc::new(move |window, command| {
+            assert_eq!(window, "main");
+            responder.acknowledge_workspace_command(command["request_id"].as_str().unwrap(), Ok(json!({"ok": true})));
+        }));
+        assert_eq!(store.workspace_command("main", "t1", "select_tab").unwrap()["ok"], true);
+        assert!(matches!(store.workspace_command("main", "missing", "select_tab"), Err(DocError::NotFound(_))));
+    }
+
+    #[tokio::test]
+    async fn rest_and_mcp_share_document_management_tools() {
+        let store = make_store();
+        let auth = format!("Bearer {}", store.api_token());
+        let app = build_router(store.clone(), PathBuf::from("."));
+        let body = json!({"title": "Agent document"});
+        let res = app.clone().oneshot(Request::post("/api/tools/new_document")
+            .header("authorization", &auth).header("content-type", "application/json")
+            .body(Body::from(body.to_string())).unwrap()).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(store.snapshot().doc.meta.title, "Agent document");
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("agent-test-{}-{}.json", std::process::id(), now_ms()));
+        let args = json!({"path": path.to_string_lossy(), "base_rev": store.snapshot().doc.rev});
+        let request = json!({"jsonrpc":"2.0", "id":1, "method":"tools/call", "params":{"name":"save_document_as", "arguments":args}});
+        let res = app.clone().oneshot(Request::post("/mcp").header("authorization", &auth)
+            .header("content-type", "application/json").body(Body::from(request.to_string())).unwrap()).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert!(path.exists());
+        assert_eq!(store.snapshot().path, path.to_string_lossy());
+        let reject = execute_mcp_tool(&ApiAppState { store: store.clone(), base_dir: PathBuf::from("."), plugins: default_plugin_host(Path::new(".")) },
+            "save_document_as", json!({"path":path.to_string_lossy(), "base_rev":store.snapshot().doc.rev}));
+        assert!(reject.is_err());
+        fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn actual_loopback_http_serves_authenticated_rest_and_mcp() {
+        use std::io::{Read, Write};
+        let store = make_store();
+        let token = store.api_token().to_owned();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = spawn_with_listener(listener, store, PathBuf::from("."));
+        let results = tokio::task::spawn_blocking(move || {
+            let send = |method: &str, path: &str, body: &str| {
+                let mut stream = std::net::TcpStream::connect(address).unwrap();
+                stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+                write!(stream, "{method} {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                let mut response = String::new();
+                stream.read_to_string(&mut response).unwrap();
+                response
+            };
+            let rest = send("GET", "/api/tools", "");
+            let mcp = send("POST", "/mcp", r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#);
+            (rest, mcp)
+        }).await.unwrap();
+        server.abort();
+        assert!(results.0.starts_with("HTTP/1.1 200"));
+        assert!(results.1.starts_with("HTTP/1.1 200"));
+        for response in [&results.0, &results.1] {
+            assert!(response.contains("new_document"));
+            assert!(response.contains("select_tab"));
+        }
+    }
+
+    #[tokio::test]
+    async fn rest_patch_and_conflict_work() {
+        let store = make_store();
+        let app = build_router(store.clone(), PathBuf::from("."));
+
+        // 1. GET /api/doc
+        let res = app
+            .clone()
+            .oneshot(Request::get("/api/doc").header("authorization", format!("Bearer {}", store.api_token())).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+
+        // 2. POST /api/doc/patch
+        let patch_body = json!({
+            "base_rev": 1,
+            "ops": [{
+                "op": "append_block",
+                "block": { "id": "b2", "type": "divider" }
+            }]
+        });
+        let res = app
+            .clone()
+            .oneshot(
+                Request::post("/api/doc/patch")
+                    .header("authorization", format!("Bearer {}", store.api_token()))
+                    .header("content-type", "application/json")
+                    .body(Body::from(patch_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(store.snapshot().doc.rev, 2);
+
+        // 3. 过期 base_rev 返回 409 Conflict
+        let conflict_body = json!({
+            "base_rev": 1,
+            "ops": [{ "op": "delete_block", "block_id": "b2" }]
+        });
+        let res = app
+            .oneshot(
+                Request::post("/api/doc/patch")
+                    .header("authorization", format!("Bearer {}", store.api_token()))
+                    .header("content-type", "application/json")
+                    .body(Body::from(conflict_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn mcp_initialize_list_and_call_work() {
+        let store = make_store();
+        let app = build_router(store.clone(), PathBuf::from("."));
+
+        let list_req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/list",
+            "params": {}
+        });
+        let res = app
+            .clone()
+            .oneshot(
+                Request::post("/mcp")
+                    .header("authorization", format!("Bearer {}", store.api_token()))
+                    .header("content-type", "application/json")
+                    .body(Body::from(list_req.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+
+        let call_req = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "patch_document",
+                "arguments": {
+                    "base_rev": 1,
+                    "ops": [{
+                        "op": "append_block",
+                        "block": {
+                            "id": "b_mcp",
+                            "type": "paragraph",
+                            "inlines": [{ "type": "text", "text": "MCP 写入" }]
+                        }
+                    }]
+                }
+            }
+        });
+        let res = app
+            .oneshot(
+                Request::post("/mcp")
+                    .header("authorization", format!("Bearer {}", store.api_token()))
+                    .header("content-type", "application/json")
+                    .body(Body::from(call_req.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(store.snapshot().doc.rev, 2);
+        assert_eq!(store.snapshot().doc.blocks.len(), 2);
+    }
+
+    #[test]
+    fn history_snapshots_and_restore_work() {
+        let store = make_store();
+        assert_eq!(store.list_history().len(), 1);
+        store
+            .apply_agent_patch(
+                Some(1),
+                vec![DocPatchOp::AppendBlock {
+                    block: Block::new("b2", BlockKind::Divider),
+                }],
+                "test-patch",
+            )
+            .unwrap();
+        assert_eq!(store.list_history().len(), 2);
+        assert_eq!(store.snapshot().doc.blocks.len(), 2);
+
+        let restored = store.restore_snapshot(1).unwrap();
+        assert_eq!(restored.doc.rev, 3);
+        assert_eq!(restored.doc.blocks.len(), 1);
+    }
+
+    #[test]
+    fn history_diff_tracks_changes_and_caps_at_30() {
+        let store = make_store();
+        for i in 1..=35u64 {
+            let block = Block::new(
+                format!("blk_{i}"),
+                BlockKind::Paragraph {
+                    align: doc_core::TextAlign::Left,
+                    role: doc_core::ParagraphRole::Normal,
+                    inlines: vec![Inline::plain(format!("第 {i} 段"))],
+                },
+            );
+            store
+                .apply_agent_patch(None, vec![DocPatchOp::AppendBlock { block }], "ui")
+                .unwrap();
+        }
+        let list = store.list_history();
+        assert_eq!(list.len(), 30);
+        assert_eq!(list[0].added_count, 1);
+
+        let latest_diff = store.get_snapshot_diff(list[0].rev).unwrap();
+        assert_eq!(latest_diff.added_count, 1);
+        assert_eq!(latest_diff.items.len(), 1);
+        assert_eq!(latest_diff.items[0].kind, DiffKind::Added);
+    }
+
+    #[test]
+    fn locked_block_rejects_agent_patch() {
+        let store = make_store();
+        let mut doc = store.snapshot().doc;
+        doc.rev += 1;
+        doc.meta
+            .custom
+            .insert("locked_blocks".to_string(), json!(["b1"]));
+        store.set_from_ui(doc, String::new(), false).unwrap();
+
+        let err = store
+            .apply_agent_patch(
+                None,
+                vec![DocPatchOp::DeleteBlock {
+                    block_id: "b1".to_string(),
+                }],
+                "agent-rest",
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("已被人类锁定"));
+    }
+}

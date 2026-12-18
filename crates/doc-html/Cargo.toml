@@ -1,0 +1,10 @@
+[package]
+name = "doc-html"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+doc-core = { path = "../doc-core" }
+html-escape.workspace = true
+base64.workspace = true

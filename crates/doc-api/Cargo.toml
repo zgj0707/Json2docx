@@ -1,0 +1,19 @@
+[package]
+name = "doc-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+doc-core = { path = "../doc-core" }
+doc-html = { path = "../doc-html" }
+doc-docx = { path = "../doc-docx" }
+doc-plugin = { path = "../doc-plugin" }
+axum.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }

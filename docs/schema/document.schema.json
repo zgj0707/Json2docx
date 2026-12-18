@@ -1,0 +1,662 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "Block": {
+      "description": "块级节点包装，每个块携带稳定唯一 `id` 以支持双端协同与局部 Patch。",
+      "oneOf": [
+        {
+          "properties": {
+            "inlines": {
+              "default": [],
+              "items": {
+                "$ref": "#/definitions/Inline"
+              },
+              "type": "array"
+            },
+            "level": {
+              "format": "uint8",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "type": {
+              "enum": [
+                "heading"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "level",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "align": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/TextAlign"
+                }
+              ],
+              "default": "left"
+            },
+            "inlines": {
+              "default": [],
+              "items": {
+                "$ref": "#/definitions/Inline"
+              },
+              "type": "array"
+            },
+            "role": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/ParagraphRole"
+                }
+              ],
+              "default": "normal"
+            },
+            "type": {
+              "enum": [
+                "paragraph"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "items": {
+              "default": [],
+              "items": {
+                "$ref": "#/definitions/ListItem"
+              },
+              "type": "array"
+            },
+            "kind": {
+              "$ref": "#/definitions/ListKind"
+            },
+            "type": {
+              "enum": [
+                "list"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "attribution": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "inlines": {
+              "default": [],
+              "items": {
+                "$ref": "#/definitions/Inline"
+              },
+              "type": "array"
+            },
+            "type": {
+              "enum": [
+                "quote"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "blocks": {
+              "default": [],
+              "items": {
+                "$ref": "#/definitions/Block"
+              },
+              "type": "array"
+            },
+            "title": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "enum": [
+                "callout"
+              ],
+              "type": "string"
+            },
+            "variant": {
+              "$ref": "#/definitions/CalloutVariant"
+            }
+          },
+          "required": [
+            "type",
+            "variant"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "code": {
+              "type": "string"
+            },
+            "filename": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "language": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "enum": [
+                "code_block"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "code",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "alignments": {
+              "items": {
+                "$ref": "#/definitions/TextAlign"
+              },
+              "type": "array"
+            },
+            "caption": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "headers": {
+              "items": {
+                "$ref": "#/definitions/TableRow"
+              },
+              "type": "array"
+            },
+            "rows": {
+              "default": [],
+              "items": {
+                "$ref": "#/definitions/TableRow"
+              },
+              "type": "array"
+            },
+            "type": {
+              "enum": [
+                "table"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "align": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/TextAlign"
+                }
+              ],
+              "default": "left"
+            },
+            "alt": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "caption": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "src": {
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "image"
+              ],
+              "type": "string"
+            },
+            "width_percent": {
+              "format": "uint8",
+              "minimum": 0.0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "src",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "type": {
+              "enum": [
+                "divider"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "type": {
+              "enum": [
+                "page_break"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "max_depth": {
+              "default": 3,
+              "format": "uint8",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "title": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "enum": [
+                "toc"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        }
+      ],
+      "properties": {
+        "id": {
+          "default": "",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "CalloutVariant": {
+      "description": "提示框变体。",
+      "enum": [
+        "info",
+        "tip",
+        "warning",
+        "danger"
+      ],
+      "type": "string"
+    },
+    "DocumentMeta": {
+      "description": "文档元信息。",
+      "properties": {
+        "authors": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "custom": {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        "date": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "subtitle": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "summary": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "title"
+      ],
+      "type": "object"
+    },
+    "Inline": {
+      "description": "行内节点。",
+      "oneOf": [
+        {
+          "properties": {
+            "marks": {
+              "items": {
+                "$ref": "#/definitions/TextMark"
+              },
+              "type": "array"
+            },
+            "text": {
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "text"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "text",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "type": {
+              "enum": [
+                "line_break"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ListItem": {
+      "description": "列表项，支持递归嵌套子块。",
+      "properties": {
+        "checked": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "children": {
+          "items": {
+            "$ref": "#/definitions/Block"
+          },
+          "type": "array"
+        },
+        "inlines": {
+          "default": [],
+          "items": {
+            "$ref": "#/definitions/Inline"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "ListKind": {
+      "description": "列表类型。",
+      "enum": [
+        "unordered",
+        "ordered",
+        "task"
+      ],
+      "type": "string"
+    },
+    "ParagraphRole": {
+      "description": "段落语义角色。",
+      "enum": [
+        "normal",
+        "lead",
+        "caption"
+      ],
+      "type": "string"
+    },
+    "TableCell": {
+      "description": "表格单元格，支持跨列与跨行合并。",
+      "properties": {
+        "colspan": {
+          "default": 1,
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "inlines": {
+          "default": [],
+          "items": {
+            "$ref": "#/definitions/Inline"
+          },
+          "type": "array"
+        },
+        "rowspan": {
+          "default": 1,
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "TableRow": {
+      "description": "表格行。",
+      "properties": {
+        "cells": {
+          "default": [],
+          "items": {
+            "$ref": "#/definitions/TableCell"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "TextAlign": {
+      "description": "文本对齐方式。",
+      "enum": [
+        "left",
+        "center",
+        "right",
+        "justify"
+      ],
+      "type": "string"
+    },
+    "TextMark": {
+      "description": "行内语义标记。",
+      "oneOf": [
+        {
+          "properties": {
+            "type": {
+              "enum": [
+                "bold"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "type": {
+              "enum": [
+                "italic"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "type": {
+              "enum": [
+                "underline"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "type": {
+              "enum": [
+                "strike"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "type": {
+              "enum": [
+                "code"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "type": {
+              "enum": [
+                "highlight"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "href": {
+              "type": "string"
+            },
+            "title": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "enum": [
+                "link"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "href",
+            "type"
+          ],
+          "type": "object"
+        }
+      ]
+    }
+  },
+  "description": "统一文档模型（Single Source of Truth）。",
+  "properties": {
+    "blocks": {
+      "default": [],
+      "items": {
+        "$ref": "#/definitions/Block"
+      },
+      "type": "array"
+    },
+    "doc_id": {
+      "default": "",
+      "type": "string"
+    },
+    "meta": {
+      "$ref": "#/definitions/DocumentMeta"
+    },
+    "rev": {
+      "default": 1,
+      "format": "uint64",
+      "minimum": 0.0,
+      "type": "integer"
+    },
+    "schema_version": {
+      "default": "1.0",
+      "type": "string"
+    }
+  },
+  "required": [
+    "meta"
+  ],
+  "title": "Document",
+  "type": "object"
+}

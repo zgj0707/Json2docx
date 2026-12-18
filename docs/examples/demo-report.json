@@ -1,0 +1,301 @@
+{
+  "schema_version": "1.0",
+  "doc_id": "demo-report-2026-w51",
+  "rev": 25,
+  "meta": {
+    "title": "AI 本地文档工作台 · 技术评审与周报示例",
+    "subtitle": "阶段一核心引擎实战导入测试（JSON → HTML / DOCX / JSON）",
+    "authors": [
+      "林鸢",
+      "工程验收组"
+    ],
+    "date": "2026-12-18",
+    "summary": "本文件作为独立外部 JSON 测试用例，用于验证桌面快捷方式一键导入、自动校验、规范化及三端实时导出预览。",
+    "custom": {
+      "lark_doc_token": "XzDAdcinxoM8OAxSTJccRcLQnih",
+      "lark_doc_url": "https://ocn860ugrb9t.feishu.cn/docx/XzDAdcinxoM8OAxSTJccRcLQnih"
+    }
+  },
+  "blocks": [
+    {
+      "id": "rep_h1_1",
+      "type": "heading",
+      "level": 1,
+      "inlines": [
+        {
+          "type": "text",
+          "text": "一、本周核心进展"
+        }
+      ]
+    },
+    {
+      "id": "rep_tasks",
+      "type": "list",
+      "kind": "task",
+      "items": [
+        {
+          "checked": true,
+          "inlines": [
+            {
+              "type": "text",
+              "text": "完成 "
+            },
+            {
+              "type": "text",
+              "text": "doc-core",
+              "marks": [
+                {
+                  "type": "code"
+                }
+              ]
+            },
+            {
+              "type": "text",
+              "text": " 协议定义与 JSON Schema 自动生成"
+            }
+          ]
+        },
+        {
+          "checked": true,
+          "inlines": [
+            {
+              "type": "text",
+              "text": "跑通中文东亚字体分离与图片比例自适应缩放"
+            }
+          ]
+        },
+        {
+          "checked": false,
+          "inlines": [
+            {
+              "type": "text",
+              "text": "下一阶段：外部自定义模板包导入（"
+            },
+            {
+              "type": "text",
+              "text": "doc-template",
+              "marks": [
+                {
+                  "type": "highlight"
+                }
+              ]
+            },
+            {
+              "type": "text",
+              "text": "）"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "rep_callout",
+      "type": "callout",
+      "variant": "tip",
+      "title": "快捷预览提示",
+      "blocks": []
+    },
+    {
+      "id": "rep_h1_2",
+      "type": "heading",
+      "level": 1,
+      "inlines": [
+        {
+          "type": "text",
+          "text": "二、模块指标与代码片段"
+        }
+      ]
+    },
+    {
+      "id": "rep_table",
+      "type": "table",
+      "headers": [
+        {
+          "cells": [
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "模块"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "核心能力与验证结果"
+                }
+              ],
+              "colspan": 2,
+              "rowspan": 1
+            }
+          ]
+        }
+      ],
+      "rows": [
+        {
+          "cells": [
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "doc-html"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "Standalone / Fragment 双模式"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "已通过"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            }
+          ]
+        },
+        {
+          "cells": [
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "doc-docx"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "OOXML 表格合并 + 图片 EMU 换算"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "已通过"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "rep_code",
+      "type": "code_block",
+      "language": "json",
+      "code": "{\n  \"op\": \"replace_block\",\n  \"block_id\": \"rep_p_lead\",\n  \"base_rev\": 1\n}"
+    },
+    {
+      "id": "rep_img",
+      "type": "divider"
+    },
+    {
+      "id": "blk_a79fb83a97bc",
+      "type": "image",
+      "src": "docs/examples/demo-chart.png",
+      "alt": "阶段性能统计图",
+      "caption": "图 1：三端编译性能示例图（自动内联与比例缩放）",
+      "width_percent": 78,
+      "align": "center"
+    },
+    {
+      "id": "rep_quote",
+      "type": "quote",
+      "inlines": [
+        {
+          "type": "text",
+          "text": "唯一数据源驱动多端渲染，让结构修改与排版样式各司其职。"
+        },
+        {
+          "type": "line_break"
+        },
+        {
+          "type": "text",
+          "text": "— Json2docx 架构备忘",
+          "marks": [
+            {
+              "type": "italic"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "blk_9e915a1d2422",
+      "type": "paragraph",
+      "align": "left",
+      "role": "normal",
+      "inlines": []
+    },
+    {
+      "id": "ai_collab_h1",
+      "type": "heading",
+      "level": 1,
+      "inlines": [
+        {
+          "type": "text",
+          "text": "三、人机实时协同演示记录"
+        }
+      ]
+    },
+    {
+      "id": "ai_collab_tasks",
+      "type": "list",
+      "kind": "task",
+      "items": [
+        {
+          "checked": true,
+          "inlines": [
+            {
+              "type": "text",
+              "text": "AI Agent 通过 MCP (base_rev=10) 局部精准 Patch 成功"
+            }
+          ]
+        },
+        {
+          "checked": false,
+          "inlines": [
+            {
+              "type": "text",
+              "text": "请弟弟在界面里任意修改几句话，我再读取你的最新改动"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "blk_h7g10zno",
+      "type": "paragraph",
+      "align": "left",
+      "role": "normal",
+      "inlines": []
+    }
+  ]
+}

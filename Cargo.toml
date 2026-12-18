@@ -1,0 +1,30 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/doc-core",
+    "crates/doc-html",
+    "crates/doc-docx",
+    "crates/doc-api",
+    "crates/doc-plugin",
+]
+exclude = ["apps/desktop/src-tauri"]
+
+[workspace.package]
+edition = "2021"
+version = "0.1.0"
+license = "MIT"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+schemars = "0.8"
+thiserror = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+html-escape = "0.2"
+docx-rs = "0.4"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+base64 = "0.22"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+axum = "0.8"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "macros"] }
+quick-xml = "0.37"

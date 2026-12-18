@@ -1,0 +1,12 @@
+[package]
+name = "doc-plugin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+doc-core = { path = "../doc-core" }
+serde.workspace = true
+serde_json.workspace = true
+base64.workspace = true
+quick-xml.workspace = true

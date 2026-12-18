@@ -1,0 +1,452 @@
+{
+  "schema_version": "1.0",
+  "doc_id": "doc-showcase-001",
+  "rev": 3,
+  "meta": {
+    "title": "AI 原生本地文档工作台 · 核心引擎阶段一验收样本",
+    "subtitle": "Single Source of Truth: JSON → HTML / DOCX / JSON 三端同步映射",
+    "authors": [
+      "林鸢",
+      "Json2docx Engine"
+    ],
+    "date": "2026-12-18",
+    "summary": "本文件覆盖全部 11 种 Block 节点与全部 Inline 语义标记，用于验证中英文混排、表格跨行列合并、Callout 提示框、代码块、图片比例自适应与分页导出效果。"
+  },
+  "blocks": [
+    {
+      "id": "blk_toc",
+      "type": "toc",
+      "title": "目录",
+      "max_depth": 3
+    },
+    {
+      "id": "blk_h1_arch",
+      "type": "heading",
+      "level": 1,
+      "inlines": [
+        {
+          "type": "text",
+          "text": "一、系统定位与协议设计"
+        }
+      ]
+    },
+    {
+      "id": "blk_lead",
+      "type": "paragraph",
+      "align": "left",
+      "role": "normal",
+      "inlines": [
+        {
+          "type": "text",
+          "text": "以结构化 JSON 作为唯一数据源（Single Source of Truth），彻底解耦文档内容与排版样式。"
+        }
+      ]
+    },
+    {
+      "id": "blk_p_marks",
+      "type": "paragraph",
+      "align": "justify",
+      "role": "normal",
+      "inlines": [
+        {
+          "type": "text",
+          "text": "行内样式支持测试："
+        },
+        {
+          "type": "text",
+          "text": "粗体强调",
+          "marks": [
+            {
+              "type": "bold"
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "text": "、"
+        },
+        {
+          "type": "text",
+          "text": "斜体文字",
+          "marks": [
+            {
+              "type": "italic"
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "text": "、"
+        },
+        {
+          "type": "text",
+          "text": "下划线",
+          "marks": [
+            {
+              "type": "underline"
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "text": "、"
+        },
+        {
+          "type": "text",
+          "text": "删除线",
+          "marks": [
+            {
+              "type": "strike"
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "text": "、"
+        },
+        {
+          "type": "text",
+          "text": "doc_core::Document",
+          "marks": [
+            {
+              "type": "code"
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "text": "、"
+        },
+        {
+          "type": "text",
+          "text": "重点高亮",
+          "marks": [
+            {
+              "type": "highlight"
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "text": " 以及 "
+        },
+        {
+          "type": "text",
+          "text": "外部超链接",
+          "marks": [
+            {
+              "type": "link",
+              "href": "https://www.rust-lang.org",
+              "title": "Rust 官网"
+            }
+          ]
+        },
+        {
+          "type": "line_break"
+        },
+        {
+          "type": "text",
+          "text": "支持段内显式换行（LineBreak）与中英文混排间距控制。"
+        }
+      ]
+    },
+    {
+      "id": "blk_quote",
+      "type": "quote",
+      "inlines": [
+        {
+          "type": "text",
+          "text": "好的文档工具应当让 AI 精准操作结构，让人类专注表达与审美。"
+        },
+        {
+          "type": "line_break"
+        },
+        {
+          "type": "text",
+          "text": "— 项目设计原则",
+          "marks": [
+            {
+              "type": "italic"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "blk_h2_list",
+      "type": "heading",
+      "level": 2,
+      "inlines": [
+        {
+          "type": "text",
+          "text": "1.1 列表与提示框能力"
+        }
+      ]
+    },
+    {
+      "id": "blk_list_task",
+      "type": "list",
+      "kind": "task",
+      "items": [
+        {
+          "checked": true,
+          "inlines": [
+            {
+              "type": "text",
+              "text": "完成 doc-core AST 协议与 JSON Schema 导出"
+            }
+          ]
+        },
+        {
+          "checked": true,
+          "inlines": [
+            {
+              "type": "text",
+              "text": "完成 doc-html 与 doc-docx 双端编译器"
+            }
+          ],
+          "children": [
+            {
+              "id": "blk_a6152k8u",
+              "type": "list",
+              "kind": "unordered",
+              "items": [
+                {
+                  "inlines": [
+                    {
+                      "type": "text",
+                      "text": "支持 HTML5 Standalone 与 Fragment 双模式"
+                    }
+                  ]
+                },
+                {
+                  "inlines": [
+                    {
+                      "type": "text",
+                      "text": "支持 DOCX 东亚字体分离与图片比例自适应"
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "checked": false,
+          "inlines": [
+            {
+              "type": "text",
+              "text": "阶段二：接入外部自定义模板引擎"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "blk_callout_tip",
+      "type": "quote",
+      "inlines": [
+        {
+          "type": "text",
+          "text": "[TIP] 工程最佳实践",
+          "marks": [
+            {
+              "type": "bold"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "blk_callout_warn",
+      "type": "quote",
+      "inlines": [
+        {
+          "type": "text",
+          "text": "[WARNING] 安全校验提示",
+          "marks": [
+            {
+              "type": "bold"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "blk_div",
+      "type": "divider"
+    },
+    {
+      "id": "blk_h1_data",
+      "type": "heading",
+      "level": 1,
+      "inlines": [
+        {
+          "type": "text",
+          "text": "二、代码块、复杂表格与图表"
+        }
+      ]
+    },
+    {
+      "id": "blk_code",
+      "type": "code_block",
+      "language": "rust",
+      "code": "use doc_core::{canonicalize_document, export_json};\n\nfn main() {\n    println!(\"Json2docx Engine Ready!\");\n}"
+    },
+    {
+      "id": "blk_table",
+      "type": "table",
+      "headers": [
+        {
+          "cells": [
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "能力模块"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "输出目标与状态"
+                }
+              ],
+              "colspan": 2,
+              "rowspan": 1
+            }
+          ]
+        }
+      ],
+      "rows": [
+        {
+          "cells": [
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "编译渲染层"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 2
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "HTML5 (Standalone/Fragment)"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "已就绪"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            }
+          ]
+        },
+        {
+          "cells": [
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "DOCX (OOXML)"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "已就绪"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            }
+          ]
+        },
+        {
+          "cells": [
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "协议校验层"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "JSON Schema Draft-07 / 2020"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "自动生成"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "blk_pb",
+      "type": "divider"
+    },
+    {
+      "id": "blk_h2_chart",
+      "type": "heading",
+      "level": 2,
+      "inlines": [
+        {
+          "type": "text",
+          "text": "2.1 嵌入式图表自适应展示"
+        }
+      ]
+    },
+    {
+      "id": "blk_img",
+      "type": "image",
+      "src": "docs/examples/demo-chart.png",
+      "alt": "阶段性能指标示例图",
+      "caption": "图 1：本地 PNG 图表（HTML 自动内联 / DOCX 等比缩放）",
+      "width_percent": 78,
+      "align": "center"
+    },
+    {
+      "id": "blk_cwblnl6r",
+      "type": "paragraph",
+      "align": "left",
+      "role": "normal",
+      "inlines": []
+    }
+  ]
+}
