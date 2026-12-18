@@ -130,3 +130,46 @@ test("editor renders local images via data URI, live toc, callout variant, and p
   expect(document.querySelector('blockquote[data-callout-variant="warning"]')).toBeTruthy();
   expect(document.querySelector('p[data-special-kind="page_break"]')).toBeTruthy();
 });
+
+test("toolbar keeps only home/insert tabs and merges review/view controls into home", async () => {
+  render(<App />);
+  await screen.findByRole("button", { name: "开始" });
+  expect(screen.getByRole("button", { name: "插入" })).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "页面" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "审阅" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "视图" })).toBeNull();
+  expect(screen.queryByText("排版质检")).toBeNull();
+  expect(screen.queryByText("编辑模式")).toBeNull();
+  expect(screen.queryByText(/拖动标签可排序/)).toBeNull();
+  expect(screen.getByText("版本控制")).toBeTruthy();
+  const previewBtn = screen.getByRole("button", { name: "预览窗格" });
+  expect(previewBtn.closest(".statusbar")).toBeTruthy();
+  expect(screen.getByText("左侧大纲")).toBeTruthy();
+  expect(screen.getByDisplayValue("100%")).toBeTruthy();
+});
+
+test("preview pane toggles on the right while keeping editor visible and supports Alt+P", async () => {
+  vi.mocked(invoke).mockImplementation(async (name: string) => {
+    if (name === "load_initial_doc") return { doc: initialDoc, path: "" };
+    if (name === "get_agent_api_info") return { url: "http://127.0.0.1:17890", rest_url: "", mcp_url: "", token: "test" };
+    if (name === "render_preview_html") return "<html><body><article>预览内容</article></body></html>";
+    if (["list_doc_history", "list_recent_docs", "list_structural_templates"].includes(name)) return [];
+    return null;
+  });
+
+  render(<App />);
+  await screen.findByText("原始内容");
+  expect(document.querySelector(".preview-pane")).toBeNull();
+
+  fireEvent.click(screen.getByText("预览窗格"));
+  await waitFor(() => expect(document.querySelector(".preview-pane")).toBeTruthy());
+  expect(document.querySelector(".tiptap")?.textContent).toContain("原始内容");
+  expect(screen.getByRole("separator", { name: "调整预览窗格宽度" })).toBeTruthy();
+  await waitFor(() => {
+    const iframe = screen.getByTitle("export-preview") as HTMLIFrameElement;
+    expect(iframe.getAttribute("srcdoc")).toContain("预览内容");
+  });
+
+  fireEvent.keyDown(window, { key: "p", altKey: true });
+  await waitFor(() => expect(document.querySelector(".preview-pane")).toBeNull());
+});

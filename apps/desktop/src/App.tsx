@@ -43,7 +43,6 @@ import {
   GitBranch,
   Highlighter,
   History,
-  Image as ImageIcon,
   ImagePlus,
   Italic,
   Link2,
@@ -109,8 +108,7 @@ import type {
   StructuralTemplateMeta,
 } from "./types";
 
-type ViewMode = "office" | "preview";
-type RibbonTab = "home" | "insert" | "page" | "review" | "view";
+type RibbonTab = "home" | "insert";
 type SaveState = "saved" | "saving" | "error";
 
 interface TabEntry {
@@ -166,7 +164,9 @@ export default function App() {
   const [tabs, setTabs] = useState<TabEntry[]>([]);
   const [activeTabId, setActiveTabId] = useState<string>("");
   const [ribbonTab, setRibbonTab] = useState<RibbonTab>("home");
-  const [viewMode, setViewMode] = useState<ViewMode>("office");
+  const [previewOpen, setPreviewOpen] = useState<boolean>(false);
+  const [previewWidth, setPreviewWidth] = useState<number>(480);
+  const [resizingPreview, setResizingPreview] = useState<boolean>(false);
   const [fileMenuOpen, setFileMenuOpen] = useState<boolean>(false);
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(true);
   const [historyOpen, setHistoryOpen] = useState<boolean>(false);
@@ -618,7 +618,7 @@ export default function App() {
   }, [toast]);
 
   const measureBlockAnchors = useCallback(() => {
-    if (viewMode !== "office" || !doc || !paperRef.current) {
+    if (!doc || !paperRef.current) {
       setBlockAnchors((prev) => prev.length === 0 ? prev : []);
       return;
     }
@@ -643,7 +643,7 @@ export default function App() {
     setBlockAnchors((prev) => prev.length === next.length && prev.every((item, i) =>
       item.id === next[i].id && item.index === next[i].index && item.top === next[i].top && item.type === next[i].type
     ) ? prev : next);
-  }, [viewMode, doc, zoomPercent]);
+  }, [doc, zoomPercent]);
 
   useEffect(() => {
     const raf = window.requestAnimationFrame(() => measureBlockAnchors());
@@ -667,6 +667,9 @@ export default function App() {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
         e.preventDefault();
         setFindOpen((v) => !v);
+      } else if (e.altKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === "p") {
+        e.preventDefault();
+        setPreviewOpen((v) => !v);
       } else if (e.key === "Escape") {
         setSlashOpen(false);
         setFileMenuOpen(false);
@@ -774,14 +777,49 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (viewMode !== "preview" || !doc) return;
-    invoke<string>("render_preview_html", {
-      doc,
-      basePath: docPath || null,
-    })
-      .then((html) => setPreviewHtml(html))
-      .catch((err) => setToast({ msg: `预览渲染失败: ${String(err)}`, isError: true }));
-  }, [viewMode, doc, docPath]);
+    if (!previewOpen || !doc) return;
+    let cancelled = false;
+    const renderPreview = () => {
+      invoke<string>("render_preview_html", {
+        doc,
+        basePath: docPath || null,
+      })
+        .then((html) => {
+          if (!cancelled) setPreviewHtml(html);
+        })
+        .catch((err) => {
+          if (!cancelled) setToast({ msg: `预览渲染失败: ${String(err)}`, isError: true });
+        });
+    };
+    if (!previewHtml) {
+      renderPreview();
+      return () => {
+        cancelled = true;
+      };
+    }
+    const timer = window.setTimeout(renderPreview, 180);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [previewOpen, doc, docPath]);
+
+  const handleStartPreviewResize = useCallback((e: ReactMouseEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setResizingPreview(true);
+    const onMove = (moveEvent: MouseEvent) => {
+      const maxW = Math.max(360, Math.floor(window.innerWidth * 0.65));
+      const nextWidth = Math.min(maxW, Math.max(300, window.innerWidth - moveEvent.clientX));
+      setPreviewWidth(nextWidth);
+    };
+    const onUp = () => {
+      setResizingPreview(false);
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  }, []);
 
   useEffect(() => {
     if (!coverImageRaw) {
@@ -1393,22 +1431,6 @@ export default function App() {
     setToast({ msg: "已采集格式：请用鼠标选中目标文字以应用格式" });
   };
 
-  const handleSetCoverImage = async () => {
-    try {
-      const dataUri = await invoke<string | null>("pick_image_dialog");
-      if (!dataUri) return;
-      updateCustomMeta({ cover_image: dataUri, cover_removed: null });
-      setToast({ msg: "已设置文档封面图（发飞书时将自动同步封面）" });
-    } catch (err) {
-      setToast({ msg: `选择封面失败: ${String(err)}`, isError: true });
-    }
-  };
-
-  const handleRemoveCoverImage = () => {
-    updateCustomMeta({ cover_image: null, cover_removed: true });
-    setToast({ msg: "已移除封面图" });
-  };
-
   const handleInsertCallout = (variant: "INFO" | "TIP" | "WARNING" | "DANGER") => {
     if (!editor) return;
     editor
@@ -1716,25 +1738,6 @@ export default function App() {
     setToast({ msg: count > 0 ? `已替换 ${count} 处「${findText}」` : `未找到「${findText}」` });
   };
 
-  const handleRunLint = async () => {
-    if (!doc) return;
-    try {
-      const diags = await invoke<
-        { plugin_id: string; severity: string; block_id?: string | null; message: string }[]
-      >("run_plugins_lint", { doc });
-      if (diags.length === 0) {
-        setToast({ msg: "排版质检通过 · 0 项问题" });
-      } else {
-        setToast({
-          msg: `质检发现 ${diags.length} 项建议：${diags.map((d) => d.message).join(" | ")}`,
-          isError: true,
-        });
-      }
-    } catch (err) {
-      setToast({ msg: `质检执行失败: ${String(err)}`, isError: true });
-    }
-  };
-
   const outlineItems = useMemo(() => {
     if (!doc) return [];
     return doc.blocks
@@ -1996,9 +1999,6 @@ export default function App() {
             [
               ["home", "开始"],
               ["insert", "插入"],
-              ["page", "页面"],
-              ["review", "审阅"],
-              ["view", "视图"],
             ] as [RibbonTab, string][]
           ).map(([key, label]) => (
             <button
@@ -2081,7 +2081,7 @@ export default function App() {
       </div>
 
       {/* ==================== 第 3 层：WPS 白色圆角分组 Ribbon 卡片 ==================== */}
-      {viewMode === "office" && editor && (
+      {editor && (
         <div className="ribbon-card-wrap">
           <div className="ribbon-card">
             {ribbonTab === "home" && (
@@ -2345,6 +2345,42 @@ export default function App() {
                     <Search size={18} color="#475569" />
                     <span>查找替换</span>
                   </button>
+                  <button
+                    className={`ribbon-big-btn ${historyOpen ? "active" : ""}`}
+                    onClick={() => {
+                      refreshHistory();
+                      setHistoryOpen((v) => !v);
+                    }}
+                  >
+                    <History size={18} color="#2563eb" />
+                    <span>版本控制</span>
+                  </button>
+                </div>
+
+                <div className="ribbon-divider" />
+
+                <div className="ribbon-group">
+                  <button
+                    className={`ribbon-big-btn ${sidebarOpen ? "active" : ""}`}
+                    onClick={() => setSidebarOpen((v) => !v)}
+                  >
+                    <PanelLeft size={18} />
+                    <span>左侧大纲</span>
+                  </button>
+                  <div style={{ display: "flex", alignItems: "center", gap: 6, padding: "0 8px" }}>
+                    <span>缩放：</span>
+                    <select
+                      className="ui-select"
+                      value={zoomPercent}
+                      onChange={(e) => setZoomPercent(Number(e.target.value))}
+                    >
+                      {[75, 90, 100, 115, 125].map((z) => (
+                        <option key={z} value={z}>
+                          {z}%
+                        </option>
+                      ))}
+                    </select>
+                  </div>
                 </div>
               </>
             )}
@@ -2427,177 +2463,12 @@ export default function App() {
                 </button>
               </div>
             )}
-
-            {ribbonTab === "page" && (
-              <div className="ribbon-group" style={{ gap: 10 }}>
-                <div className="ribbon-col">
-                  <div className="ribbon-row" style={{ gap: 6 }}>
-                    <span style={{ fontSize: 11, color: "#64748b" }}>页边距</span>
-                    <select
-                      className="ribbon-select"
-                      value={pageMargins}
-                      onChange={(e) => updateCustomMeta({ page_margins: e.target.value })}
-                    >
-                      <option value="normal">常规 (25.4mm)</option>
-                      <option value="narrow">窄边距 (12.7mm)</option>
-                      <option value="wide">宽边距 (31.8mm)</option>
-                    </select>
-                  </div>
-                  <div className="ribbon-row" style={{ gap: 6 }}>
-                    <span style={{ fontSize: 11, color: "#64748b" }}>行距</span>
-                    <select
-                      className="ribbon-select"
-                      value={lineHeight}
-                      onChange={(e) => updateCustomMeta({ line_height: e.target.value })}
-                    >
-                      <option value="1.35">1.35 倍</option>
-                      <option value="1.5">1.5 倍</option>
-                      <option value="1.72">1.72 倍 (默认)</option>
-                      <option value="2.0">2.0 倍</option>
-                    </select>
-                  </div>
-                </div>
-
-                <div className="ribbon-divider" />
-
-                <div className="ribbon-col">
-                  <label className="ribbon-check">
-                    <input
-                      type="checkbox"
-                      checked={firstLineIndent}
-                      onChange={(e) =>
-                        updateCustomMeta({ first_line_indent: e.target.checked || null })
-                      }
-                    />
-                    <span>正文首行缩进 2 字符</span>
-                  </label>
-                  <label className="ribbon-check">
-                    <input
-                      type="checkbox"
-                      checked={headingAutoNumber}
-                      onChange={(e) =>
-                        updateCustomMeta({ heading_auto_number: e.target.checked || null })
-                      }
-                    />
-                    <span>标题自动编号 (同步飞书 seq=auto)</span>
-                  </label>
-                </div>
-
-                <div className="ribbon-divider" />
-
-                <div className="ribbon-col">
-                  <input
-                    className="ribbon-select"
-                    style={{ width: 150 }}
-                    placeholder="页眉文本 (Word/飞书同步)"
-                    value={pageHeader}
-                    onChange={(e) => updateCustomMeta({ page_header: e.target.value })}
-                  />
-                  <input
-                    className="ribbon-select"
-                    style={{ width: 150 }}
-                    placeholder="页脚文本 (Word/飞书同步)"
-                    value={pageFooter}
-                    onChange={(e) => updateCustomMeta({ page_footer: e.target.value })}
-                  />
-                </div>
-
-                <div className="ribbon-divider" />
-
-                <button className="ribbon-big-btn" onClick={handleSetCoverImage}>
-                  <ImageIcon size={18} color="#2563eb" />
-                  <span>设置封面</span>
-                </button>
-                {coverImageRaw && (
-                  <button className="ribbon-big-btn" onClick={handleRemoveCoverImage}>
-                    <Trash2 size={18} color="#dc2626" />
-                    <span>移除封面</span>
-                  </button>
-                )}
-              </div>
-            )}
-
-            {ribbonTab === "review" && (
-              <div className="ribbon-group">
-                <button className="ribbon-big-btn" onClick={handleRunLint}>
-                  <Sparkles size={18} color="#d97706" />
-                  <span>排版质检</span>
-                </button>
-                <button
-                  className={`ribbon-big-btn ${historyOpen ? "active" : ""}`}
-                  onClick={() => {
-                    refreshHistory();
-                    setHistoryOpen((v) => !v);
-                  }}
-                >
-                  <History size={18} color="#2563eb" />
-                  <span>版本控制</span>
-                </button>
-                <button className="ribbon-big-btn" onClick={() => setFindOpen((v) => !v)}>
-                  <Search size={18} color="#475569" />
-                  <span>查找替换</span>
-                </button>
-              </div>
-            )}
-
-            {ribbonTab === "view" && (
-              <div className="ribbon-group">
-                <button
-                  className={`ribbon-big-btn ${viewMode === "office" ? "active" : ""}`}
-                  onClick={() => setViewMode("office")}
-                >
-                  <FileText size={18} />
-                  <span>编辑模式</span>
-                </button>
-                <button
-                  className="ribbon-big-btn"
-                  onClick={() => setViewMode("preview")}
-                >
-                  <Eye size={18} color="#2563eb" />
-                  <span>导出预览</span>
-                </button>
-                <button
-                  className={`ribbon-big-btn ${sidebarOpen ? "active" : ""}`}
-                  onClick={() => setSidebarOpen((v) => !v)}
-                >
-                  <PanelLeft size={18} />
-                  <span>左侧大纲</span>
-                </button>
-                <div className="ribbon-divider" />
-                <div style={{ display: "flex", alignItems: "center", gap: 6, padding: "0 8px" }}>
-                  <span>缩放：</span>
-                  <select
-                    className="ui-select"
-                    value={zoomPercent}
-                    onChange={(e) => setZoomPercent(Number(e.target.value))}
-                  >
-                    {[75, 90, 100, 115, 125].map((z) => (
-                      <option key={z} value={z}>
-                        {z}%
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              </div>
-            )}
-          </div>
-        </div>
-      )}
-
-      {/* 预览模式下提供返回编辑栏 */}
-      {viewMode === "preview" && (
-        <div className="ribbon-card-wrap">
-          <div className="ribbon-card" style={{ minHeight: 44, justifyContent: "space-between" }}>
-            <span>当前为 HTML 导出排版预览模式（与最终导出效果一致）</span>
-            <button className="ui-btn ui-btn-primary" onClick={() => setViewMode("office")}>
-              返回 Office 编辑
-            </button>
           </div>
         </div>
       )}
 
       {/* 图片选中悬浮编辑气泡（不推挤 A4 纸） */}
-      {viewMode === "office" && editor && inImage && activeImgAttrs && (
+      {editor && inImage && activeImgAttrs && (
         <div className="image-context-bar">
           <strong>图片：</strong>
           {[25, 50, 75, 100].map((wp) => (
@@ -2653,7 +2524,7 @@ export default function App() {
       )}
 
       {/* 表格上下文工具条 */}
-      {viewMode === "office" && editor && inTable && (
+      {editor && inTable && (
         <div className="table-context-bar">
           <strong>{inGridLayout ? "并排分栏：" : "表格操作："}</strong>
           <button className="table-ctx-btn" onClick={() => editor.chain().focus().addRowBefore().run()}>
@@ -2695,7 +2566,7 @@ export default function App() {
         </div>
       )}
 
-      {findOpen && viewMode === "office" && (
+      {findOpen && (
         <div className="find-bar">
           <input
             className="find-input"
@@ -2718,7 +2589,7 @@ export default function App() {
         </div>
       )}
 
-      {slashOpen && viewMode === "office" && editor && (
+      {slashOpen && editor && (
         <div className="slash-menu">
           <strong style={{ fontSize: 12, color: "#64748b" }}>/ 快捷插入：</strong>
           <button
@@ -2799,8 +2670,7 @@ export default function App() {
       )}
 
       <main className="main-area">
-        {viewMode === "office" && (
-          <>
+        <>
             {sidebarOpen && (
               <aside className="sidebar">
                 <div className="sidebar-section">
@@ -3180,10 +3050,35 @@ export default function App() {
               </aside>
             )}
           </>
-        )}
 
-        {viewMode === "preview" && (
-          <iframe className="full-iframe" title="export-preview" srcDoc={previewHtml} />
+        {previewOpen && (
+          <>
+            <div
+              className={`preview-resizer ${resizingPreview ? "dragging" : ""}`}
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="调整预览窗格宽度"
+              onMouseDown={handleStartPreviewResize}
+            />
+            <aside className="preview-pane" style={{ width: previewWidth }}>
+              <div className="preview-pane-header">
+                <span className="preview-pane-title">预览窗格</span>
+                <button
+                  className="icon-btn"
+                  title="关闭预览窗格 (Alt+P)"
+                  onClick={() => setPreviewOpen(false)}
+                >
+                  <X size={14} />
+                </button>
+              </div>
+              <iframe
+                className="preview-pane-iframe"
+                title="export-preview"
+                srcDoc={previewHtml}
+                style={resizingPreview ? { pointerEvents: "none" } : undefined}
+              />
+            </aside>
+          </>
         )}
       </main>
 
@@ -3200,7 +3095,15 @@ export default function App() {
               .catch((err) => setToast({ msg: `复制失败: ${String(err)}`, isError: true }));
           }}>复制 Agent 连接配置</button>}
         </span>
-        <span>拖动标签可排序 · 拖出顶栏拆分为窗口 · 拖回窗口顶栏自动合并</span>
+        <button
+          type="button"
+          className={`statusbar-toggle-btn ${previewOpen ? "active" : ""}`}
+          title="显示或隐藏右侧预览窗格 (Alt+P)"
+          onClick={() => setPreviewOpen((v) => !v)}
+        >
+          <Eye size={13} />
+          <span>预览窗格</span>
+        </button>
       </footer>
 
       {larkImportOpen && (
