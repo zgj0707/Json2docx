@@ -1,9 +1,34 @@
 use crate::error::DocError;
-use crate::model::{Block, BlockKind, Document};
+use crate::model::{AnnotationStatus, Block, BlockKind, DocAnnotation, Document};
 use crate::validate::{canonicalize_document, validate_document};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis().min(u64::MAX as u128) as u64)
+        .unwrap_or(0)
+}
+
+// Distinguish an absent field (leave unchanged) from JSON null (clear it).
+fn deserialize_nullable_field<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where D: serde::Deserializer<'de> {
+    Option::<String>::deserialize(deserializer).map(Some)
+}
+
+fn ensure_unique_annotation_ids(annotations: &[DocAnnotation]) -> Result<(), DocError> {
+    let mut seen = HashSet::new();
+    for ann in annotations {
+        if !ann.id.trim().is_empty() && !seen.insert(&ann.id) {
+            return Err(DocError::validation(vec![crate::error::ValidationIssue::new(
+                "annotations", format!("检测到重复的批注 id: '{}'", ann.id),
+            )]));
+        }
+    }
+    Ok(())
+}
 
 fn ensure_unique_explicit_ids(blocks: &[Block], seen: &mut HashSet<String>) -> Result<(), DocError> {
     for block in blocks {
@@ -52,6 +77,26 @@ pub enum DocPatchOp {
     },
     DeleteBlock {
         block_id: String,
+    },
+    AddAnnotation {
+        annotation: DocAnnotation,
+    },
+    UpdateAnnotation {
+        annotation_id: String,
+        #[serde(default)]
+        comment: Option<String>,
+        #[serde(default)]
+        status: Option<AnnotationStatus>,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_nullable_field")]
+        resolution: Option<Option<String>>,
+    },
+    ResolveAnnotation {
+        annotation_id: String,
+        #[serde(default)]
+        resolution: Option<String>,
+    },
+    DeleteAnnotation {
+        annotation_id: String,
     },
 }
 
@@ -127,8 +172,36 @@ pub fn apply_patch(
                 .ok_or_else(|| DocError::NotFound(format!("未找到 block_id: '{block_id}'")))?;
                 candidate.blocks.remove(pos);
             }
+            DocPatchOp::AddAnnotation { mut annotation } => {
+                let now = now_ms();
+                if annotation.created_at_ms == 0 { annotation.created_at_ms = now; }
+                if annotation.updated_at_ms == 0 { annotation.updated_at_ms = now.max(annotation.created_at_ms); }
+                candidate.annotations.push(annotation);
+            }
+            DocPatchOp::UpdateAnnotation { annotation_id, comment, status, resolution } => {
+                let ann = candidate.annotations.iter_mut().find(|a| a.id == annotation_id)
+                    .ok_or_else(|| DocError::NotFound(format!("未找到 annotation_id: '{annotation_id}'")))?;
+                let changed = comment.is_some() || status.is_some() || resolution.is_some();
+                if let Some(value) = comment { ann.comment = value; }
+                if let Some(value) = status { ann.status = value; }
+                if let Some(value) = resolution { ann.resolution = value; }
+                if changed { ann.updated_at_ms = now_ms().max(ann.updated_at_ms).max(ann.created_at_ms); }
+            }
+            DocPatchOp::ResolveAnnotation { annotation_id, resolution } => {
+                let ann = candidate.annotations.iter_mut().find(|a| a.id == annotation_id)
+                    .ok_or_else(|| DocError::NotFound(format!("未找到 annotation_id: '{annotation_id}'")))?;
+                ann.status = AnnotationStatus::Resolved;
+                ann.resolution = resolution;
+                ann.updated_at_ms = now_ms().max(ann.updated_at_ms).max(ann.created_at_ms);
+            }
+            DocPatchOp::DeleteAnnotation { annotation_id } => {
+                let pos = candidate.annotations.iter().position(|a| a.id == annotation_id)
+                    .ok_or_else(|| DocError::NotFound(format!("未找到 annotation_id: '{annotation_id}'")))?;
+                candidate.annotations.remove(pos);
+            }
         }
         ensure_unique_explicit_ids(&candidate.blocks, &mut HashSet::new())?;
+        ensure_unique_annotation_ids(&candidate.annotations)?;
     }
 
     canonicalize_document(&mut candidate);

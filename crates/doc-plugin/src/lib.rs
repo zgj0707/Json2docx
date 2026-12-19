@@ -365,6 +365,7 @@ mod tests {
             schema_version: CURRENT_SCHEMA_VERSION.to_string(),
             doc_id: "lint-test".to_string(),
             rev: 1,
+            annotations: Vec::new(),
             meta: DocumentMeta {
                 title: "质检测试".to_string(),
                 ..Default::default()
@@ -416,6 +417,7 @@ mod tests {
             schema_version: CURRENT_SCHEMA_VERSION.to_string(),
             doc_id: "hook-test".to_string(),
             rev: 1,
+            annotations: Vec::new(),
             meta: DocumentMeta {
                 title: "钩子测试".to_string(),
                 ..Default::default()
@@ -431,6 +433,7 @@ mod tests {
             schema_version: CURRENT_SCHEMA_VERSION.to_string(),
             doc_id: "lark-xml-test".to_string(),
             rev: 1,
+            annotations: Vec::new(),
             meta: DocumentMeta {
                 title: "A & B <飞书测试>".to_string(),
                 ..Default::default()

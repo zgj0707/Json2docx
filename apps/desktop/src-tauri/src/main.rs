@@ -3,7 +3,7 @@
 use base64::Engine;
 use doc_api::{
     bind_local_listener, default_plugin_host, spawn_with_listener, DocDiff, DocSnapshotSummary,
-    DocumentStore, WorkspaceTab,
+    resolve_auth_storage_dir, DocumentStore, PairingDecision, PendingPairing, TrustedAgentInfo, WorkspaceTab,
 };
 use doc_core::{
     build_structural_template, canonicalize_document, export_json, list_structural_templates as core_list_structural_templates,
@@ -229,6 +229,7 @@ fn initial_document_pair() -> (Document, String) {
         schema_version: CURRENT_SCHEMA_VERSION.to_string(),
         doc_id: String::new(),
         rev: 1,
+        annotations: Vec::new(),
         meta: DocumentMeta {
             title: "未命名文档".to_string(),
             ..Default::default()
@@ -328,6 +329,7 @@ fn create_new_window(
                 schema_version: CURRENT_SCHEMA_VERSION.to_string(),
                 doc_id: String::new(),
                 rev: 1,
+                annotations: Vec::new(),
                 meta: DocumentMeta {
                     title: format!("未命名文档 {idx}"),
                     ..Default::default()
@@ -478,6 +480,26 @@ fn save_doc_to_file(
 #[tauri::command]
 fn get_agent_api_info(info: State<'_, AgentApiInfo>) -> AgentApiInfo {
     info.inner().clone()
+}
+
+#[tauri::command]
+fn list_pending_pairings(store: State<'_, DocumentStore>) -> Vec<PendingPairing> {
+    store.list_pending_pairings()
+}
+
+#[tauri::command]
+fn decide_pairing(store: State<'_, DocumentStore>, pair_id: String, decision: PairingDecision) -> Result<(), String> {
+    store.decide_pairing(&pair_id, decision)
+}
+
+#[tauri::command]
+fn list_trusted_agents(store: State<'_, DocumentStore>) -> Vec<TrustedAgentInfo> {
+    store.list_trusted_agents()
+}
+
+#[tauri::command]
+fn revoke_trusted_agent(store: State<'_, DocumentStore>, id: String) -> Result<(), String> {
+    store.revoke_trusted_agent(&id)
 }
 
 #[tauri::command]
@@ -686,6 +708,9 @@ async fn sync_to_lark(
 ) -> Result<LarkSyncResult, String> {
     let mut normalized = doc;
     canonicalize_document(&mut normalized);
+    let sync_source = normalized.clone();
+    let (sync_baseline, sync_disk_baseline) = store.prepare_ui_sync(&sync_source)
+        .map_err(|e| format!("无法开始飞书同步: {e}"))?;
     let base_dir = resolve_repo_root();
     let app_cb = app.clone();
     let (res, updated_doc) = tauri::async_runtime::spawn_blocking(move || {
@@ -703,8 +728,8 @@ async fn sync_to_lark(
     .await
     .map_err(|e| format!("后台任务失败: {e}"))??;
 
-    let cur_path = store.snapshot().path;
-    let _ = store.set_from_ui(updated_doc, cur_path, true);
+    store.save_synced_from_ui(&sync_baseline, &sync_source, sync_disk_baseline.as_deref(), updated_doc)
+        .map_err(|e| format!("飞书云端同步已完成，但本地保存失败: {e}"))?;
     let _ = app.emit(
         "lark:sync-progress",
         LarkImportProgress {
@@ -723,11 +748,12 @@ fn export_document_dialog(
     format: String,
     base_path: Option<String>,
 ) -> Result<Option<ExportResult>, String> {
-    let mut normalized = doc;
+    let mut normalized = doc.without_annotations();
     canonicalize_document(&mut normalized);
     plugins
         .run_before_export(&mut normalized, &format)
         .map_err(|e| e.to_string())?;
+    normalized.annotations.clear();
 
     let (ext, filter_name) = match format.as_str() {
         "html" => ("html", "HTML 文档"),
@@ -885,6 +911,12 @@ fn log_fatal(msg: &str) {
 fn main() {
     let (init_doc, init_path) = initial_document_pair();
     let store = DocumentStore::new(init_doc, init_path);
+    if let Err(err) = store.set_auth_storage_dir(resolve_auth_storage_dir()) {
+        let msg = format!("读取 Agent 授权信息失败: {err}");
+        log_fatal(&msg);
+        eprintln!("{msg}");
+        std::process::exit(1);
+    }
     let base_dir = resolve_repo_root();
     let plugins = default_plugin_host(&base_dir);
 
@@ -929,16 +961,21 @@ fn main() {
             store.set_workspace_callback(Arc::new(move |window, command| {
                 let _ = workspace_app.emit_to(&window, "agent:workspace-command", command);
             }));
+            let pairing_app = app.handle().clone();
+            store.set_pairing_callback(Arc::new(move || {
+                let _ = pairing_app.emit("agent:pair-request", ());
+            }));
 
             // 启动嵌入式本地 HTTP + MCP 服务
             let (listener, port) = tauri::async_runtime::block_on(bind_local_listener(17890))?;
+            let url = format!("http://127.0.0.1:{port}");
+            store.write_runtime_info(port, &url, std::process::id())?;
             let base_dir = resolve_repo_root();
             let store_for_srv = store.clone();
             tauri::async_runtime::spawn(async move {
                 let _ = spawn_with_listener(listener, store_for_srv, base_dir).await;
             });
 
-            let url = format!("http://127.0.0.1:{port}");
             app.manage(AgentApiInfo {
                 rest_url: format!("{url}/api/doc"),
                 mcp_url: format!("{url}/mcp"),
@@ -964,6 +1001,10 @@ fn main() {
             open_json_dialog,
             save_doc_to_file,
             get_agent_api_info,
+            list_pending_pairings,
+            decide_pairing,
+            list_trusted_agents,
+            revoke_trusted_agent,
             list_plugins,
             run_plugins_lint,
             list_structural_templates,
@@ -983,7 +1024,14 @@ fn main() {
             pick_attachment_dialog,
             read_local_image_data_uri
         ])
-        .run(tauri::generate_context!());
+        .build(tauri::generate_context!())
+        .map(|app| app.run(|handle, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                if let Err(err) = handle.state::<DocumentStore>().remove_runtime_info() {
+                    eprintln!("清理 Agent 运行信息失败: {err}");
+                }
+            }
+        }));
 
     if let Err(err) = res {
         let msg = format!("启动 Json2docx 桌面工作台失败: {err}");

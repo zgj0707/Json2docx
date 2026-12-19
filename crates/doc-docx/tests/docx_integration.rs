@@ -27,6 +27,7 @@ fn docx_contains_chinese_fonts_spans_image_and_page_break() {
         schema_version: CURRENT_SCHEMA_VERSION.to_string(),
         doc_id: "doc-int-001".to_string(),
         rev: 1,
+        annotations: Vec::new(),
         meta: DocumentMeta {
             title: "DOCX 集成验收测试".to_string(),
             subtitle: Some("中英文混排与 OOXML 结构验证".to_string()),

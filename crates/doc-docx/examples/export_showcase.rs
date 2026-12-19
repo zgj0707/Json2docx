@@ -45,6 +45,7 @@ fn build_showcase_document() -> Document {
         schema_version: CURRENT_SCHEMA_VERSION.to_string(),
         doc_id: "doc-showcase-001".to_string(),
         rev: 1,
+        annotations: Vec::new(),
         meta: DocumentMeta {
             title: "AI 原生本地文档工作台 · 核心引擎阶段一验收样本".to_string(),
             subtitle: Some("Single Source of Truth: JSON → HTML / DOCX / JSON 三端同步映射".to_string()),

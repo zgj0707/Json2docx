@@ -1,9 +1,116 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Node, NodeViewWrapper, ReactNodeViewRenderer, type NodeViewProps } from "@tiptap/react";
+import { Extension, Node, NodeViewWrapper, ReactNodeViewRenderer, type NodeViewProps } from "@tiptap/react";
+import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
+import { Plugin, PluginKey } from "@tiptap/pm/state";
+import { Decoration, DecorationSet } from "@tiptap/pm/view";
 import StarterKit from "@tiptap/starter-kit";
 import Image from "@tiptap/extension-image";
 import { Table, TableCell, TableHeader } from "@tiptap/extension-table";
+import type { DocAnnotation } from "./types";
+
+export const ANNOTATION_PLUGIN_KEY = new PluginKey("docAnnotations");
+
+interface TextPositions {
+  text: string;
+  starts: number[];
+  ends: number[];
+}
+
+// Keep ProseMirror positions for every UTF-16 code unit, including text split by marks.
+function textPositions(node: ProseMirrorNode, contentStart: number): TextPositions {
+  let text = "";
+  const starts: number[] = [];
+  const ends: number[] = [];
+  let previousEnd: number | null = null;
+  node.descendants((child, offset) => {
+    if (!child.isText || !child.text) return;
+    const start = contentStart + offset;
+    if (previousEnd !== null && start > previousEnd) {
+      text += "\n";
+      starts.push(previousEnd);
+      ends.push(start);
+    }
+    text += child.text;
+    for (let index = 0; index < child.text.length; index += 1) {
+      starts.push(start + index);
+      ends.push(start + index + 1);
+    }
+    previousEnd = start + child.text.length;
+  });
+  return { text, starts, ends };
+}
+
+export function findAnnotationBlock(doc: ProseMirrorNode, blockId: string): { node: ProseMirrorNode; pos: number } | null {
+  let found: { node: ProseMirrorNode; pos: number } | null = null;
+  doc.descendants((node, pos) => {
+    if (!found && node.attrs.blockId === blockId) found = { node, pos };
+    return !found;
+  });
+  return found;
+}
+
+function matchAnnotation(positions: TextPositions, annotation: DocAnnotation): { from: number; to: number } | null {
+  const { text, starts, ends } = positions;
+  const quote = annotation.quote;
+  if (!quote) return null;
+  let bestIndex = -1;
+  let bestScore = -1;
+  for (let index = text.indexOf(quote); index !== -1; index = text.indexOf(quote, index + 1)) {
+    const before = text.slice(0, index);
+    const after = text.slice(index + quote.length);
+    const score = Number(Boolean(annotation.prefix) && before.endsWith(annotation.prefix!)) +
+      Number(Boolean(annotation.suffix) && after.startsWith(annotation.suffix!));
+    if (score > bestScore) {
+      bestIndex = index;
+      bestScore = score;
+    }
+  }
+  if (bestIndex < 0) return null;
+  const from = starts[bestIndex];
+  const to = ends[bestIndex + quote.length - 1];
+  return from !== undefined && to !== undefined && from < to ? { from, to } : null;
+}
+
+export function findAnnotationRange(doc: ProseMirrorNode, annotation: DocAnnotation): { from: number; to: number } | null {
+  if (!annotation.quote) return null;
+  const block = findAnnotationBlock(doc, annotation.block_id);
+  return (block && matchAnnotation(textPositions(block.node, block.pos + 1), annotation)) ||
+    matchAnnotation(textPositions(doc, 0), annotation);
+}
+
+export const AnnotationHighlight = Extension.create<{
+  getAnnotations: () => DocAnnotation[];
+  getActiveId: () => string | null;
+}>({
+  name: "annotationHighlight",
+  addOptions() {
+    return { getAnnotations: () => [], getActiveId: () => null };
+  },
+  addProseMirrorPlugins() {
+    const { getAnnotations, getActiveId } = this.options;
+    const decorations = (doc: ProseMirrorNode) => {
+      const activeId = getActiveId();
+      const marks = getAnnotations().flatMap((annotation) => {
+        const range = findAnnotationRange(doc, annotation);
+        if (!range) return [];
+        const cls = ["doc-annotation-mark", annotation.status === "resolved" && "resolved", annotation.id === activeId && "active"].filter(Boolean).join(" ");
+        return [Decoration.inline(range.from, range.to, { class: cls, "data-annotation-id": annotation.id })];
+      });
+      return DecorationSet.create(doc, marks);
+    };
+    return [new Plugin({
+      key: ANNOTATION_PLUGIN_KEY,
+      state: {
+        init: (_, state) => decorations(state.doc),
+        apply: (transaction, previous) => transaction.docChanged || transaction.getMeta(ANNOTATION_PLUGIN_KEY)
+          ? decorations(transaction.doc)
+          : previous,
+      },
+      props: { decorations: (state) => ANNOTATION_PLUGIN_KEY.getState(state) },
+    })];
+  },
+});
 
 const resolvedImageCache = new Map<string, string>();
 
@@ -293,7 +400,8 @@ export const CustomTableCell = TableCell.extend({
       cellAlign: {
         default: null,
         parseHTML: (el: HTMLElement) => el.style.textAlign || null,
-        renderHTML: () => ({}),
+        renderHTML: (attrs: Record<string, unknown>) =>
+          attrs.cellAlign ? { style: `text-align: ${attrs.cellAlign};` } : {},
       },
       gridWidthPercent: {
         default: null,
@@ -302,15 +410,9 @@ export const CustomTableCell = TableCell.extend({
           return raw ? Number(raw) : null;
         },
         renderHTML: (attrs: Record<string, unknown>) => {
-          const styles: string[] = [];
-          if (attrs.cellAlign) styles.push(`text-align: ${attrs.cellAlign}`);
-          if (attrs.gridWidthPercent) styles.push(`width: ${attrs.gridWidthPercent}%`);
-          return {
-            ...(attrs.gridWidthPercent
-              ? { "data-grid-width": String(attrs.gridWidthPercent) }
-              : {}),
-            ...(styles.length > 0 ? { style: `${styles.join("; ")};` } : {}),
-          };
+          return attrs.gridWidthPercent
+            ? { "data-grid-width": String(attrs.gridWidthPercent), style: `width: ${attrs.gridWidthPercent}%;` }
+            : {};
         },
       },
     };
@@ -380,7 +482,7 @@ export const DocumentAttributes = StarterKit.extend({
               const language = typeof attrs.language === "string" ? attrs.language.trim() : "";
               const header =
                 filename && language
-                  ? `${filename} · ${language}`
+                  ? `${filename}  ${language}`
                   : filename || language;
               return {
                 ...(filename ? { "data-filename": filename } : {}),

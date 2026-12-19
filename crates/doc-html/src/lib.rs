@@ -13,6 +13,7 @@ mod tests {
             schema_version: CURRENT_SCHEMA_VERSION.to_string(),
             doc_id: "doc-html-001".to_string(),
             rev: 1,
+            annotations: Vec::new(),
             meta: DocumentMeta {
                 title: "HTML 渲染测试 <script>alert(1)</script>".to_string(),
                 subtitle: Some("副标题".to_string()),

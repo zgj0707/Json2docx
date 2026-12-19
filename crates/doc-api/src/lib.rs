@@ -6,7 +6,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use doc_core::{
-    apply_patch, canonicalize_document, export_json, validate_document, Block, BlockKind,
+    apply_patch, canonicalize_document, export_json, validate_document, AnnotationStatus, Block, BlockKind, DocAnnotation,
     build_structural_template, generate_json_schema, list_structural_templates, DocError, DocPatchOp, Document, DocumentMeta, Inline, ThemeTokens, CURRENT_SCHEMA_VERSION,
 };
 use doc_docx::{render_docx, DocxRenderOptions};
@@ -23,6 +23,9 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
+
+mod auth;
+pub use auth::{resolve_auth_storage_dir, write_private_json, PairingCallback, PairingDecision, PendingPairing, TrustedAgentInfo};
 
 pub type DocChangeCallback = Arc<dyn Fn(Document, String, String) + Send + Sync>;
 pub type WorkspaceCommandCallback = Arc<dyn Fn(String, Value) + Send + Sync>;
@@ -58,6 +61,7 @@ pub enum DiffKind {
     Removed,
     Modified,
     MetaChanged,
+    AnnotationChanged,
 }
 
 /// 单个结构块的变更详情。
@@ -216,6 +220,20 @@ fn block_readable_text(block: &Block) -> String {
     }
 }
 
+fn annotation_readable_text(annotation: &DocAnnotation) -> String {
+    let status = match annotation.status {
+        AnnotationStatus::Open => "待处理",
+        AnnotationStatus::Resolved => "已解决",
+    };
+    let mut parts = vec![format!("[{status}] {}", annotation.comment)];
+    if !annotation.quote.is_empty() { parts.push(format!("引用: {}", annotation.quote)); }
+    if let Some(prefix) = &annotation.prefix { parts.push(format!("前文: {prefix}")); }
+    if let Some(suffix) = &annotation.suffix { parts.push(format!("后文: {suffix}")); }
+    if let Some(resolution) = &annotation.resolution { parts.push(format!("解决说明: {resolution}")); }
+    parts.push(format!("批注 ID: {} / 块 ID: {} / 创建: {} / 更新: {}", annotation.id, annotation.block_id, annotation.created_at_ms, annotation.updated_at_ms));
+    parts.join("\n")
+}
+
 /// 计算两个文档版本之间的结构化 Diff。
 pub fn compute_doc_diff(prev: Option<&Document>, curr: &Document) -> DocDiff {
     let Some(old) = prev else {
@@ -316,6 +334,40 @@ pub fn compute_doc_diff(prev: Option<&Document>, curr: &Document) -> DocDiff {
         }
     }
 
+    let old_annotations: HashMap<&str, &DocAnnotation> = old.annotations.iter().map(|a| (a.id.as_str(), a)).collect();
+    let new_annotations: HashMap<&str, &DocAnnotation> = curr.annotations.iter().map(|a| (a.id.as_str(), a)).collect();
+    for ann in &old.annotations {
+        if !new_annotations.contains_key(ann.id.as_str()) {
+            removed_count += 1;
+            items.push(BlockDiffItem {
+                kind: DiffKind::AnnotationChanged,
+                block_id: ann.block_id.clone(), block_type: "annotation".into(), label: "批注".into(),
+                before: Some(annotation_readable_text(ann)), after: None,
+            });
+        }
+    }
+    for ann in &curr.annotations {
+        match old_annotations.get(ann.id.as_str()) {
+            None => {
+                added_count += 1;
+                items.push(BlockDiffItem {
+                    kind: DiffKind::AnnotationChanged,
+                    block_id: ann.block_id.clone(), block_type: "annotation".into(), label: "批注".into(),
+                    before: None, after: Some(annotation_readable_text(ann)),
+                });
+            }
+            Some(old_ann) if *old_ann != ann => {
+                modified_count += 1;
+                items.push(BlockDiffItem {
+                    kind: DiffKind::AnnotationChanged,
+                    block_id: ann.block_id.clone(), block_type: "annotation".into(), label: "批注".into(),
+                    before: Some(annotation_readable_text(old_ann)), after: Some(annotation_readable_text(ann)),
+                });
+            }
+            _ => {}
+        }
+    }
+
     DocDiff {
         from_rev: Some(old.rev),
         to_rev: curr.rev,
@@ -332,18 +384,18 @@ fn format_diff_summary(diff: &DocDiff) -> String {
     }
     let mut parts = Vec::new();
     if diff.added_count > 0 {
-        parts.push(format!("+{} 块", diff.added_count));
+        parts.push(format!("+{} 项", diff.added_count));
     }
     if diff.modified_count > 0 {
         parts.push(format!("~{} 处修改", diff.modified_count));
     }
     if diff.removed_count > 0 {
-        parts.push(format!("-{} 块", diff.removed_count));
+        parts.push(format!("-{} 项", diff.removed_count));
     }
     if parts.is_empty() {
         "无内容变更".to_string()
     } else {
-        parts.join(" · ")
+        parts.join(" / ")
     }
 }
 
@@ -377,6 +429,12 @@ fn disk_matches_baseline(disk: &Document, base: &Document) -> bool {
     if disk.schema_version.trim().is_empty() { expected.schema_version = disk.schema_version.clone(); }
     if disk.rev == 0 { expected.rev = 0; }
     align(&disk.blocks, &mut expected.blocks, &mut std::collections::HashSet::new());
+    let mut seen = std::collections::HashSet::new();
+    for (disk_ann, expected_ann) in disk.annotations.iter().zip(&mut expected.annotations) {
+        if disk_ann.id.trim().is_empty() || !seen.insert(&disk_ann.id) {
+            expected_ann.id = disk_ann.id.clone();
+        }
+    }
     disk == &expected
 }
 
@@ -417,6 +475,8 @@ pub struct DocumentStore {
     history: Arc<RwLock<Vec<DocSnapshot>>>,
     on_external_change: Arc<RwLock<Option<DocChangeCallback>>>,
     api_token: Arc<String>,
+    auth: Arc<Mutex<auth::AuthState>>,
+    pairing_callback: Arc<RwLock<Option<PairingCallback>>>,
     workspace: Arc<RwLock<HashMap<String, WorkspaceWindow>>>,
     workspace_callback: Arc<RwLock<Option<WorkspaceCommandCallback>>>,
     workspace_pending: Arc<Mutex<HashMap<String, std::sync::mpsc::SyncSender<Result<Value, String>>>>>,
@@ -443,6 +503,8 @@ impl DocumentStore {
             history: Arc::new(RwLock::new(vec![init_snap])),
             on_external_change: Arc::new(RwLock::new(None)),
             api_token: Arc::new(format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple())),
+            auth: Arc::new(Mutex::new(auth::AuthState::new(resolve_auth_storage_dir()))),
+            pairing_callback: Arc::new(RwLock::new(None)),
             workspace: Arc::new(RwLock::new(HashMap::new())),
             workspace_callback: Arc::new(RwLock::new(None)),
             workspace_pending: Arc::new(Mutex::new(HashMap::new())),
@@ -769,6 +831,83 @@ impl DocumentStore {
         Ok(updated)
     }
 
+    /// Capture the active document and its disk baseline before a cloud sync.
+    pub fn prepare_ui_sync(&self, source: &Document) -> Result<(SharedDocState, Option<Vec<u8>>), DocError> {
+        let baseline = self.snapshot();
+        if baseline.doc.doc_id != source.doc_id || baseline.doc.rev > source.rev ||
+            (baseline.doc.rev == source.rev && baseline.doc != *source) {
+            return Err(DocError::Conflict { expected_rev: source.rev, current_rev: baseline.doc.rev });
+        }
+        let disk_baseline = if baseline.path.trim().is_empty() {
+            None
+        } else {
+            match fs::read(&baseline.path) {
+                Ok(bytes) => {
+                    let disk: Document = serde_json::from_slice(&bytes)?;
+                    if !disk_matches_baseline(&disk, &baseline.doc) && !disk_matches_baseline(&disk, source) {
+                        return Err(DocError::Render("磁盘文档与当前文档不一致，请先处理保存冲突".into()));
+                    }
+                    Some(bytes)
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error.into()),
+            }
+        };
+        Ok((baseline, disk_baseline))
+    }
+
+    /// Commit a UI-initiated cloud sync only if the active document has not
+    /// changed since sync began (or has caught up to the submitted UI state).
+    pub fn save_synced_from_ui(
+        &self,
+        baseline: &SharedDocState,
+        source: &Document,
+        disk_baseline: Option<&[u8]>,
+        mut doc: Document,
+    ) -> Result<SharedDocState, DocError> {
+        if baseline.doc.doc_id != source.doc_id || baseline.doc.rev > source.rev ||
+            (baseline.doc.rev == source.rev && baseline.doc != *source) {
+            return Err(DocError::Conflict { expected_rev: source.rev, current_rev: baseline.doc.rev });
+        }
+        if doc.doc_id != source.doc_id || doc.annotations != source.annotations {
+            return Err(DocError::Render("同步结果更改了文档身份或批注".into()));
+        }
+        canonicalize_document(&mut doc);
+        validate_document(&doc).map_err(DocError::validation)?;
+
+        let updated = {
+            let mut guard = self.inner.write().expect("DocumentStore lock poisoned");
+            if guard.path != baseline.path || guard.doc.doc_id != source.doc_id ||
+                (guard.doc != baseline.doc && guard.doc != *source) {
+                return Err(DocError::Render("同步期间活动文档已更改，请处理冲突后重试本地保存".into()));
+            }
+            doc.rev = guard.doc.rev.max(source.rev).saturating_add(1);
+            if !guard.path.trim().is_empty() {
+                let disk_unchanged = match fs::read(&guard.path) {
+                    Ok(bytes) => Some(bytes.as_slice()) == disk_baseline ||
+                        serde_json::from_slice::<Document>(&bytes).ok()
+                            .map(|disk| disk_matches_baseline(&disk, source)).unwrap_or(false),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => disk_baseline.is_none(),
+                    Err(error) => return Err(error.into()),
+                };
+                if !disk_unchanged {
+                    return Err(DocError::Render("同步期间磁盘文档已更改，请处理冲突后重试本地保存".into()));
+                }
+                let text = export_json(&doc, true)?;
+                atomic_write(Path::new(&guard.path), text.as_bytes())?;
+            }
+            guard.doc = doc;
+            guard.clone()
+        };
+        self.push_snapshot(&updated.doc, "lark-sync");
+        if let Ok(cb) = self.on_external_change.read() {
+            if let Some(cb) = cb.as_ref() {
+                cb(updated.doc.clone(), updated.path.clone(), "lark-sync".into());
+            }
+        }
+        Ok(updated)
+    }
+
     pub fn export_to_path(
         &self,
         format: &str,
@@ -781,10 +920,11 @@ impl DocumentStore {
 }
 
 fn export_document_to_path(doc: &Document, format: &str, output_path: &Path, base_dir: &Path) -> Result<usize, DocError> {
+        let clean_doc = doc.without_annotations();
         let bytes: Vec<u8> = match format {
-            "json" => export_json(doc, true)?.into_bytes(),
+            "json" => export_json(&clean_doc, true)?.into_bytes(),
             "html" => render_html(
-                doc,
+                &clean_doc,
                 &HtmlRenderOptions {
                     mode: HtmlMode::Standalone,
                     embed_images: true,
@@ -795,7 +935,7 @@ fn export_document_to_path(doc: &Document, format: &str, output_path: &Path, bas
             )?
             .into_bytes(),
             "docx" => render_docx(
-                doc,
+                &clean_doc,
                 &DocxRenderOptions {
                     base_dir: Some(base_dir.to_path_buf()),
                     theme: ThemeTokens::default_cn(),
@@ -900,6 +1040,26 @@ async fn get_doc_handler(State(state): State<ApiAppState>) -> impl IntoResponse 
     Json(state.store.snapshot())
 }
 
+fn annotations_response(doc: &Document, status: &str) -> Result<Value, DocError> {
+    let filter = match status {
+        "all" => None,
+        "open" => Some(AnnotationStatus::Open),
+        "resolved" => Some(AnnotationStatus::Resolved),
+        _ => return Err(DocError::validation(vec![doc_core::ValidationIssue::new(
+            "status", "status 必须为 open、resolved 或 all",
+        )])),
+    };
+    let annotations: Vec<&DocAnnotation> = doc.annotations.iter()
+        .filter(|ann| filter.map_or(true, |status| ann.status == status))
+        .collect();
+    Ok(json!({ "rev": doc.rev, "count": annotations.len(), "annotations": annotations }))
+}
+
+async fn get_annotations_handler(State(state): State<ApiAppState>) -> impl IntoResponse {
+    // "all" is a valid built-in filter and cannot fail.
+    Json(annotations_response(&state.store.snapshot().doc, "all").expect("valid status"))
+}
+
 async fn get_outline_handler(State(state): State<ApiAppState>) -> impl IntoResponse {
     let snap = state.store.snapshot();
     let blocks: Vec<OutlineBlockItem> = snap.doc.blocks.iter().map(block_summary).collect();
@@ -972,12 +1132,13 @@ async fn export_doc_handler(
     Json(req): Json<ExportRequest>,
 ) -> Response {
     let out_path = PathBuf::from(&req.output_path);
-    let mut snap = state.store.snapshot();
-    if let Err(e) = state.plugins.run_before_export(&mut snap.doc, &req.format) {
+    let snap = state.store.snapshot();
+    let mut clean_doc = snap.doc.without_annotations();
+    if let Err(e) = state.plugins.run_before_export(&mut clean_doc, &req.format) {
         return error_response(e);
     }
     let base = document_base_dir(&snap.path, &state.base_dir);
-    match export_document_to_path(&snap.doc, &req.format, &out_path, &base) {
+    match export_document_to_path(&clean_doc, &req.format, &out_path, &base) {
         Ok(bytes) => Json(json!({
             "path": out_path.to_string_lossy(),
             "bytes": bytes
@@ -1128,7 +1289,7 @@ fn mcp_tools_list() -> Value {
             },
             {
                 "name": "patch_document",
-                "description": "以乐观锁方式对文档执行局部原子修改（UpdateMeta / UpdateBlock / InsertBlockAfter / AppendBlock / DeleteBlock），修改后自动落盘并实时同步到桌面端界面",
+                "description": "以乐观锁方式对文档执行局部原子修改（UpdateMeta / UpdateBlock / InsertBlockAfter / AppendBlock / DeleteBlock / AddAnnotation / UpdateAnnotation / ResolveAnnotation / DeleteAnnotation），修改后自动落盘并实时同步到桌面端界面",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -1137,6 +1298,21 @@ fn mcp_tools_list() -> Value {
                     },
                     "required": ["ops"]
                 }
+            },
+            {
+                "name": "list_annotations",
+                "description": "列出当前文档批注，可按处理状态筛选",
+                "inputSchema": { "type": "object", "properties": { "status": { "type": "string", "enum": ["open", "resolved", "all"], "default": "all" } } }
+            },
+            {
+                "name": "resolve_annotation",
+                "description": "将指定批注标记为已解决并可附解决说明",
+                "inputSchema": { "type": "object", "properties": { "annotation_id": { "type": "string" }, "resolution": { "type": "string" }, "base_rev": { "type": "integer" } }, "required": ["annotation_id"] }
+            },
+            {
+                "name": "delete_annotation",
+                "description": "删除指定批注",
+                "inputSchema": { "type": "object", "properties": { "annotation_id": { "type": "string" }, "base_rev": { "type": "integer" } }, "required": ["annotation_id"] }
             },
             {
                 "name": "replace_document",
@@ -1215,7 +1391,7 @@ fn execute_mcp_tool(state: &ApiAppState, name: &str, args: Value) -> Result<Valu
         "new_document" => {
             let title = args.get("title").and_then(Value::as_str).unwrap_or("未命名文档");
             let doc = Document { schema_version: CURRENT_SCHEMA_VERSION.into(), doc_id: String::new(), rev: 1,
-                meta: DocumentMeta { title: title.into(), ..Default::default() }, blocks: Vec::new() };
+                meta: DocumentMeta { title: title.into(), ..Default::default() }, blocks: Vec::new(), annotations: Vec::new() };
             Ok(serde_json::to_value(state.store.open_from_agent(doc, String::new())?)?)
         }
         "open_document" => {
@@ -1300,6 +1476,32 @@ fn execute_mcp_tool(state: &ApiAppState, name: &str, args: Value) -> Result<Valu
             Ok(json!({"html": html, "rev": snap.doc.rev}))
         }
         "get_document" => Ok(serde_json::to_value(state.store.snapshot())?),
+        "list_annotations" => {
+            let status = match args.get("status") {
+                None => "all",
+                Some(value) => value.as_str().ok_or_else(|| DocError::validation(vec![doc_core::ValidationIssue::new("status", "status 必须是字符串")]))?,
+            };
+            annotations_response(&state.store.snapshot().doc, status)
+        }
+        "resolve_annotation" | "delete_annotation" => {
+            let annotation_id = args.get("annotation_id").and_then(Value::as_str)
+                .ok_or_else(|| DocError::validation(vec![doc_core::ValidationIssue::new("annotation_id", "缺少 annotation_id")]))?;
+            let base_rev = match args.get("base_rev") {
+                None => None,
+                Some(value) => Some(value.as_u64().ok_or_else(|| DocError::validation(vec![doc_core::ValidationIssue::new("base_rev", "base_rev 必须是非负整数")]))?),
+            };
+            let op = if name == "resolve_annotation" {
+                let resolution = match args.get("resolution") {
+                    None => None,
+                    Some(value) => Some(value.as_str().ok_or_else(|| DocError::validation(vec![doc_core::ValidationIssue::new("resolution", "resolution 必须是字符串")]))?.to_string()),
+                };
+                DocPatchOp::ResolveAnnotation { annotation_id: annotation_id.into(), resolution }
+            } else {
+                DocPatchOp::DeleteAnnotation { annotation_id: annotation_id.into() }
+            };
+            let updated = state.store.apply_agent_patch(base_rev, vec![op], "agent-mcp")?;
+            Ok(json!({ "rev": updated.doc.rev, "path": updated.path }))
+        }
         "get_outline" => {
             let snap = state.store.snapshot();
             let blocks: Vec<OutlineBlockItem> = snap.doc.blocks.iter().map(block_summary).collect();
@@ -1341,7 +1543,7 @@ fn execute_mcp_tool(state: &ApiAppState, name: &str, args: Value) -> Result<Valu
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| DocError::Render("缺少 output_path 参数".to_string()))?;
             let snap = state.store.snapshot();
-            let mut doc = snap.doc;
+            let mut doc = snap.doc.without_annotations();
             state.plugins.run_before_export(&mut doc, format)?;
             let base = document_base_dir(&snap.path, &state.base_dir);
             let bytes = export_document_to_path(&doc, format, Path::new(output_path), &base)?;
@@ -1456,6 +1658,7 @@ pub fn build_router_with_plugins(
         .route("/health", get(health_handler))
         .route("/api/doc", get(get_doc_handler).put(replace_doc_handler))
         .route("/api/doc/outline", get(get_outline_handler))
+        .route("/api/doc/annotations", get(get_annotations_handler))
         .route("/api/doc/history", get(history_handler))
         .route("/api/doc/history/{rev}/diff", get(history_diff_handler))
         .route("/api/doc/patch", post(patch_doc_handler))
@@ -1468,6 +1671,8 @@ pub fn build_router_with_plugins(
         .route("/api/tools/{name}", post(agent_tool_handler))
         .route("/mcp", post(mcp_handler))
         .layer(middleware::from_fn_with_state(store, require_api_token))
+        .route("/api/pair", post(auth::pair_handler))
+        .route("/api/pair/{pair_id}/poll", post(auth::poll_handler))
         .layer(middleware::from_fn(reject_browser_origins))
         .with_state(state)
 }
@@ -1477,10 +1682,7 @@ async fn require_api_token(State(store): State<DocumentStore>, request: Request,
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
         .unwrap_or("");
-    let expected = store.api_token().as_bytes();
-    let bytes = supplied.as_bytes();
-    let equal = bytes.len() == expected.len() && bytes.iter().zip(expected).fold(0u8, |d, (a, b)| d | (a ^ b)) == 0;
-    if !equal { return (StatusCode::UNAUTHORIZED, "Bearer token required").into_response(); }
+    if !store.authenticate_agent(supplied) { return (StatusCode::UNAUTHORIZED, "Bearer token required").into_response(); }
     next.run(request).await
 }
 
@@ -1525,13 +1727,50 @@ mod tests {
     use axum::body::Body;
     use axum::http::Request;
     use doc_core::{DocumentMeta, CURRENT_SCHEMA_VERSION};
+    use std::io::{Cursor, Read};
     use tower::ServiceExt;
 
-    fn make_store() -> DocumentStore {
+    const NOTE_SENTINEL: &str = "AGENT_SECRET_NOTE_42";
+
+    fn test_annotation(id: &str, block_id: &str) -> DocAnnotation {
+        DocAnnotation {
+            id: id.into(), block_id: block_id.into(), quote: "selection".into(),
+            prefix: Some("prefix".into()), suffix: Some("suffix".into()),
+            comment: NOTE_SENTINEL.into(), status: AnnotationStatus::Open,
+            resolution: None, created_at_ms: 10, updated_at_ms: 10,
+        }
+    }
+
+    fn annotation_test_dir() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target")
+            .join(format!("annotation-test-{}", uuid::Uuid::new_v4().simple()))
+    }
+
+    fn assert_docx_has_no_note(bytes: &[u8]) {
+        let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+        let mut xml_count = 0;
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i).unwrap();
+            let name = entry.name().to_owned();
+            let mut contents = Vec::new();
+            entry.read_to_end(&mut contents).unwrap();
+            assert!(!contents.windows(NOTE_SENTINEL.len()).any(|part| part == NOTE_SENTINEL.as_bytes()), "leaked in {name}");
+            if name.ends_with(".xml") { xml_count += 1; }
+        }
+        assert!(xml_count > 0, "DOCX must contain XML entries");
+    }
+
+    async fn response_json(response: Response) -> Value {
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    pub(super) fn make_store() -> DocumentStore {
         let doc = Document {
             schema_version: CURRENT_SCHEMA_VERSION.to_string(),
             doc_id: "api-test-doc".to_string(),
             rev: 1,
+            annotations: Vec::new(),
             meta: DocumentMeta {
                 title: "API 协同测试".to_string(),
                 ..Default::default()
@@ -1545,6 +1784,249 @@ mod tests {
             )],
         };
         DocumentStore::new(doc, "")
+    }
+
+    #[test]
+    fn annotations_survive_save_but_are_absent_from_all_exports_and_renderers() {
+        let dir = annotation_test_dir();
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("saved.json");
+        let mut doc = make_store().snapshot().doc;
+        let mut ann = test_annotation(NOTE_SENTINEL, NOTE_SENTINEL);
+        ann.quote = NOTE_SENTINEL.into();
+        ann.prefix = Some(NOTE_SENTINEL.into());
+        ann.suffix = Some(NOTE_SENTINEL.into());
+        ann.resolution = Some(NOTE_SENTINEL.into());
+        doc.annotations.push(ann);
+        let store = DocumentStore::new(doc.clone(), path.to_string_lossy().to_string());
+        store.save_ui_document(doc.clone(), path.to_string_lossy().to_string(), None).unwrap();
+        let disk: Document = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(disk.annotations, doc.annotations);
+        assert!(fs::read_to_string(&path).unwrap().contains(NOTE_SENTINEL));
+
+        for format in ["json", "html", "docx"] {
+            let export = dir.join(format!("export.{format}"));
+            export_document_to_path(&doc, format, &export, &dir).unwrap();
+            let bytes = fs::read(export).unwrap();
+            if format == "docx" { assert_docx_has_no_note(&bytes); }
+            else {
+                let text = String::from_utf8(bytes).unwrap();
+                assert!(!text.contains(NOTE_SENTINEL), "leaked in {format}");
+                if format == "json" { assert!(serde_json::from_str::<Value>(&text).unwrap().get("annotations").is_none()); }
+            }
+        }
+
+        // Exercise the renderers directly as well as the stripping export wrapper.
+        let html = render_html(&doc, &HtmlRenderOptions::default()).unwrap();
+        assert_eq!(html, render_html(&doc.without_annotations(), &HtmlRenderOptions::default()).unwrap());
+        assert!(!html.contains(NOTE_SENTINEL));
+        assert_docx_has_no_note(&render_docx(&doc, &DocxRenderOptions::default()).unwrap());
+        let lark = doc_plugin::document_to_lark_xml(&doc, &dir, &dir).unwrap();
+        let clean_lark = doc_plugin::document_to_lark_xml(&doc.without_annotations(), &dir, &dir).unwrap();
+        assert_eq!(lark, clean_lark);
+        assert!(!lark.contains(NOTE_SENTINEL));
+        assert_eq!(store.snapshot().doc.annotations, doc.annotations);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn annotation_diffs_include_added_modified_removed_and_readable_fields() {
+        let mut old = make_store().snapshot().doc;
+        old.annotations = vec![test_annotation("removed", "b1"), test_annotation("changed", "b1")];
+        let mut current = old.clone();
+        current.rev += 1;
+        current.annotations.remove(0);
+        current.annotations[0].status = AnnotationStatus::Resolved;
+        current.annotations[0].resolution = Some("Corrected".into());
+        current.annotations.push(test_annotation("added", "deleted-block"));
+        let diff = compute_doc_diff(Some(&old), &current);
+        assert_eq!((diff.added_count, diff.modified_count, diff.removed_count), (1, 1, 1));
+        assert_eq!(diff.items.len(), 3);
+        assert!(diff.items.iter().all(|i| i.kind == DiffKind::AnnotationChanged && i.block_type == "annotation" && i.label == "批注"));
+        assert!(diff.items.iter().any(|i| i.before.is_some() && i.after.is_none()));
+        assert!(diff.items.iter().any(|i| i.before.as_deref().unwrap_or("").contains("待处理") && i.after.as_deref().unwrap_or("").contains("Corrected")));
+        assert!(diff.items.iter().any(|i| i.block_id == "deleted-block" && i.before.is_none() && i.after.is_some()));
+        let summary = format_diff_summary(&diff);
+        assert!(summary.contains(" / "));
+        assert!(!summary.contains('·'));
+        let store = DocumentStore::new(old, "");
+        store.replace_from_agent(current, Some(1), "test").unwrap();
+        assert_eq!(store.list_history()[0].modified_count, 1);
+    }
+
+    #[test]
+    fn all_store_save_paths_preserve_annotations_and_legacy_baselines() {
+        let dir = annotation_test_dir();
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.json");
+        let saved_as = dir.join("copy.json");
+        let mut legacy = make_store().snapshot().doc;
+        legacy.annotations = vec![test_annotation("", "b1"), test_annotation("same", "b1"), test_annotation("same", "deleted")];
+        fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let store = DocumentStore::new(legacy, path.to_string_lossy().to_string());
+        let baseline = store.snapshot().doc;
+        store.save_ui_document(baseline.clone(), path.to_string_lossy().to_string(), Some(baseline.clone())).unwrap();
+        let disk: Document = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(disk.annotations, baseline.annotations);
+        store.set_from_ui(baseline.clone(), path.to_string_lossy().to_string(), true).unwrap();
+        let replacement = store.replace_from_agent(baseline, Some(1), "test").unwrap();
+        let disk: Document = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(disk.annotations, replacement.doc.annotations);
+        store.save_as_from_agent(saved_as.to_string_lossy().to_string(), false, replacement.doc.rev).unwrap();
+        let copy: Document = serde_json::from_slice(&fs::read(saved_as).unwrap()).unwrap();
+        assert_eq!(copy.annotations, replacement.doc.annotations);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn ui_cloud_sync_saves_annotations_and_rejects_concurrent_edits() {
+        let dir = annotation_test_dir();
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sync.json");
+        let mut doc = make_store().snapshot().doc;
+        doc.annotations.push(test_annotation("a1", "b1"));
+        let store = DocumentStore::new(doc.clone(), path.to_string_lossy().to_string());
+        store.save_ui_document(doc.clone(), path.to_string_lossy().to_string(), None).unwrap();
+        let (baseline, disk_baseline) = store.prepare_ui_sync(&doc).unwrap();
+        let mut synced = doc.clone();
+        synced.meta.custom.insert("lark_doc_token".into(), json!("cloud-token"));
+        let saved = store.save_synced_from_ui(&baseline, &doc, disk_baseline.as_deref(), synced.clone()).unwrap();
+        assert_eq!(saved.doc.rev, 2);
+        assert_eq!(saved.doc.annotations, doc.annotations);
+        let disk: Document = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(disk, saved.doc);
+        assert_eq!(disk.meta.custom["lark_doc_token"], "cloud-token");
+
+        let failed = store.save_synced_from_ui(&baseline, &doc, disk_baseline.as_deref(), synced);
+        assert!(failed.is_err());
+        let disk_after: Document = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(disk_after, disk);
+
+        let current = store.snapshot();
+        let before_concurrent = fs::read(&path).unwrap();
+        let mut external = current.doc.clone();
+        external.annotations[0].comment = "external change".into();
+        fs::write(&path, serde_json::to_vec(&external).unwrap()).unwrap();
+        assert!(store.prepare_ui_sync(&current.doc).is_err());
+        assert!(store.save_synced_from_ui(&current, &current.doc, Some(&before_concurrent), current.doc.clone()).is_err());
+        let external_after: Document = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(external_after, external);
+
+        fs::write(&path, &before_concurrent).unwrap();
+        store.apply_agent_patch(Some(2), vec![DocPatchOp::ResolveAnnotation {
+            annotation_id: "a1".into(), resolution: Some("new agent result".into()),
+        }], "test").unwrap();
+        assert!(store.save_synced_from_ui(&current, &current.doc, Some(&before_concurrent), current.doc.clone()).is_err());
+        let after_agent: Document = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(after_agent.annotations[0].resolution.as_deref(), Some("new agent result"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn annotation_tools_and_rest_endpoint_work_end_to_end() {
+        let dir = annotation_test_dir();
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("active.json");
+        let mut doc = make_store().snapshot().doc;
+        doc.annotations = vec![test_annotation("a1", "b1"), test_annotation("a2", "b1")];
+        let store = DocumentStore::new(doc.clone(), path.to_string_lossy().to_string());
+        store.save_ui_document(doc, path.to_string_lossy().to_string(), None).unwrap();
+        let auth = format!("Bearer {}", store.api_token());
+        let app = build_router(store.clone(), dir.clone());
+        let get = app.clone().oneshot(Request::get("/api/doc/annotations").header("authorization", &auth).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(get.status(), StatusCode::OK);
+        let listed = response_json(get).await;
+        assert_eq!(listed["count"], 2);
+        assert_eq!(listed["rev"], 1);
+        let tools = mcp_tools_list();
+        for name in ["list_annotations", "resolve_annotation", "delete_annotation"] {
+            assert!(tools["tools"].as_array().unwrap().iter().any(|tool| tool["name"] == name));
+        }
+        let mcp = app.clone().oneshot(Request::post("/mcp").header("authorization", &auth)
+            .header("content-type", "application/json").body(Body::from(json!({
+                "jsonrpc":"2.0", "id":1, "method":"tools/call",
+                "params":{"name":"list_annotations", "arguments":{"status":"open"}}
+            }).to_string())).unwrap()).await.unwrap();
+        let mcp = response_json(mcp).await;
+        let mcp_result: Value = serde_json::from_str(mcp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(mcp_result["count"], 2);
+        let updated_block = Block::new("b1", BlockKind::Heading { level: 1, inlines: vec![Inline::plain("Edited by agent")] });
+        let patch = app.clone().oneshot(Request::post("/api/tools/patch_document").header("authorization", &auth)
+            .header("content-type", "application/json").body(Body::from(json!({"base_rev":1, "ops":[
+                {"op":"update_block", "block_id":"b1", "block":updated_block},
+                {"op":"resolve_annotation", "annotation_id":"a1", "resolution":"Fixed with edit"}
+            ]}).to_string())).unwrap()).await.unwrap();
+        assert_eq!(patch.status(), StatusCode::OK);
+        assert_eq!(response_json(patch).await["rev"], 2);
+        let disk: Document = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(disk.annotations[0].status, AnnotationStatus::Resolved);
+        assert_eq!(disk.annotations[0].resolution.as_deref(), Some("Fixed with edit"));
+        assert_eq!(block_readable_text(&disk.blocks[0]), "[H1] Edited by agent");
+        let stale = app.clone().oneshot(Request::post("/api/tools/resolve_annotation").header("authorization", &auth)
+            .header("content-type", "application/json").body(Body::from(json!({"annotation_id":"a2", "base_rev":1}).to_string())).unwrap()).await.unwrap();
+        assert_eq!(stale.status(), StatusCode::CONFLICT);
+        assert_eq!(store.snapshot().doc.rev, 2);
+        let resolve = app.clone().oneshot(Request::post("/api/tools/resolve_annotation").header("authorization", &auth)
+            .header("content-type", "application/json").body(Body::from(json!({"annotation_id":"a2", "resolution":"Done", "base_rev":2}).to_string())).unwrap()).await.unwrap();
+        assert_eq!(resolve.status(), StatusCode::OK);
+        assert_eq!(response_json(resolve).await["rev"], 3);
+        let filtered = app.clone().oneshot(Request::post("/api/tools/list_annotations").header("authorization", &auth)
+            .header("content-type", "application/json").body(Body::from(json!({"status":"resolved"}).to_string())).unwrap()).await.unwrap();
+        assert_eq!(response_json(filtered).await["count"], 2);
+        let invalid = app.clone().oneshot(Request::post("/api/tools/list_annotations").header("authorization", &auth)
+            .header("content-type", "application/json").body(Body::from(json!({"status":"invalid"}).to_string())).unwrap()).await.unwrap();
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+        let delete = app.oneshot(Request::post("/api/tools/delete_annotation").header("authorization", &auth)
+            .header("content-type", "application/json").body(Body::from(json!({"annotation_id":"a1", "base_rev":3}).to_string())).unwrap()).await.unwrap();
+        assert_eq!(delete.status(), StatusCode::OK);
+        assert_eq!(response_json(delete).await["rev"], 4);
+        let disk: Document = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(disk.annotations.len(), 1);
+        assert_eq!(disk.annotations[0].id, "a2");
+        assert_eq!(disk.annotations[0].resolution.as_deref(), Some("Done"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn export_hooks_cannot_receive_or_export_annotations() {
+        use doc_plugin::{DocPlugin, PluginCapability, PluginMeta};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Hook(Arc<AtomicUsize>);
+        impl DocPlugin for Hook {
+            fn meta(&self) -> PluginMeta {
+                PluginMeta { id: "check-clean-export".into(), name: "test".into(), version: "1".into(),
+                    description: String::new(), capabilities: vec![PluginCapability::Transform], is_external: false }
+            }
+            fn before_export(&self, doc: &mut Document, _format: &str) -> Result<(), DocError> {
+                assert!(doc.annotations.is_empty(), "export hook received private annotations");
+                self.0.fetch_add(1, Ordering::SeqCst);
+                // An annotation introduced by a hook must also stay out of JSON exports.
+                doc.annotations.push(test_annotation("hook", "b1"));
+                Ok(())
+            }
+        }
+        let dir = annotation_test_dir();
+        fs::create_dir_all(&dir).unwrap();
+        let mut doc = make_store().snapshot().doc;
+        doc.annotations.push(test_annotation("private", "b1"));
+        let store = DocumentStore::new(doc, "");
+        let auth = format!("Bearer {}", store.api_token());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut host = PluginHost::default();
+        host.register(Box::new(Hook(calls.clone())));
+        let app = build_router_with_plugins(store.clone(), dir.clone(), Arc::new(host));
+        for (route, name) in [("/api/doc/export", "rest.json"), ("/api/tools/export_document", "tool.json")] {
+            let path = dir.join(name);
+            let response = app.clone().oneshot(Request::post(route).header("authorization", &auth)
+                .header("content-type", "application/json").body(Body::from(json!({"format":"json", "output_path":path}).to_string())).unwrap()).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let output = fs::read_to_string(path).unwrap();
+            assert!(!output.contains(NOTE_SENTINEL));
+            assert!(serde_json::from_str::<Value>(&output).unwrap().get("annotations").is_none());
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(store.snapshot().doc.annotations[0].comment, NOTE_SENTINEL);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
@@ -1886,6 +2368,7 @@ mod tests {
         let store = make_store();
         let mut doc = store.snapshot().doc;
         doc.rev += 1;
+        doc.annotations.push(test_annotation("locked-ann", "b1"));
         doc.meta
             .custom
             .insert("locked_blocks".to_string(), json!(["b1"]));
@@ -1901,5 +2384,13 @@ mod tests {
             )
             .unwrap_err();
         assert!(err.to_string().contains("已被人类锁定"));
+        let resolved = store.apply_agent_patch(Some(2), vec![DocPatchOp::ResolveAnnotation {
+            annotation_id: "locked-ann".into(), resolution: Some("reviewed".into()),
+        }], "test").unwrap();
+        assert_eq!(resolved.doc.annotations[0].status, AnnotationStatus::Resolved);
+        let deleted = store.apply_agent_patch(Some(3), vec![DocPatchOp::DeleteAnnotation {
+            annotation_id: "locked-ann".into(),
+        }], "test").unwrap();
+        assert!(deleted.doc.annotations.is_empty());
     }
 }

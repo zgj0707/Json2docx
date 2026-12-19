@@ -36,6 +36,47 @@ pub struct Document {
     pub meta: DocumentMeta,
     #[serde(default)]
     pub blocks: Vec<Block>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub annotations: Vec<DocAnnotation>,
+}
+
+impl Document {
+    /// Return a copy suitable for formats that must not include annotations.
+    pub fn without_annotations(&self) -> Document {
+        let mut doc = self.clone();
+        doc.annotations.clear();
+        doc
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AnnotationStatus {
+    #[default]
+    Open,
+    Resolved,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct DocAnnotation {
+    #[serde(default)]
+    pub id: String,
+    pub block_id: String,
+    #[serde(default)]
+    pub quote: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suffix: Option<String>,
+    pub comment: String,
+    #[serde(default)]
+    pub status: AnnotationStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution: Option<String>,
+    #[serde(default)]
+    pub created_at_ms: u64,
+    #[serde(default)]
+    pub updated_at_ms: u64,
 }
 
 /// 文档元信息。

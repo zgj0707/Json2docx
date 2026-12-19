@@ -295,6 +295,7 @@ pub fn build_structural_template(id: &str) -> Option<Document> {
         schema_version: CURRENT_SCHEMA_VERSION.to_string(),
         doc_id: String::new(),
         rev: 1,
+        annotations: Vec::new(),
         meta,
         blocks,
     };
