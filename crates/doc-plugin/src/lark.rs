@@ -1687,6 +1687,7 @@ pub fn lark_xml_to_document(
             .map(|s| format!("lark_{s}"))
             .unwrap_or_default(),
         rev: 1,
+        annotations: Vec::new(),
         meta: DocumentMeta {
             title: title.trim().to_string(),
             custom,
@@ -2167,6 +2168,7 @@ mod tests {
             schema_version: CURRENT_SCHEMA_VERSION.to_string(),
             doc_id: "lark_roundtrip_test".to_string(),
             rev: 1,
+            annotations: Vec::new(),
             meta: DocumentMeta {
                 title: "飞书双向解析测试".to_string(),
                 ..Default::default()
@@ -2341,6 +2343,7 @@ mod tests {
             schema_version: CURRENT_SCHEMA_VERSION.to_string(),
             doc_id: "grid_test".to_string(),
             rev: 1,
+            annotations: Vec::new(),
             meta: DocumentMeta {
                 title: "并排图片与列宽".to_string(),
                 ..Default::default()

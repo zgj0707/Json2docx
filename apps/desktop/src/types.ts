@@ -76,12 +76,28 @@ export interface DocumentMeta {
   custom?: Record<string, unknown>;
 }
 
+export type AnnotationStatus = "open" | "resolved";
+
+export interface DocAnnotation {
+  id: string;
+  block_id: string;
+  quote: string;
+  prefix?: string | null;
+  suffix?: string | null;
+  comment: string;
+  status: AnnotationStatus;
+  resolution?: string | null;
+  created_at_ms: number;
+  updated_at_ms: number;
+}
+
 export interface DocumentModel {
   schema_version: string;
   doc_id: string;
   rev: number;
   meta: DocumentMeta;
   blocks: Block[];
+  annotations?: DocAnnotation[];
 }
 
 export interface AgentApiInfo {
@@ -89,6 +105,23 @@ export interface AgentApiInfo {
   rest_url: string;
   mcp_url: string;
   token: string;
+}
+
+export interface PendingPairing {
+  pair_id: string;
+  client_name: string;
+  created_at_ms: number;
+  expires_at_ms: number;
+}
+
+export type PairingDecision = "allow_once" | "trust" | "deny";
+
+export interface TrustedAgentInfo {
+  id: string;
+  client_name: string;
+  created_at_ms: number;
+  last_used_at_ms: number | null;
+  remembered: boolean;
 }
 
 export interface ExternalDocUpdate {
@@ -113,7 +146,7 @@ export interface StructuralTemplateMeta {
   description: string;
 }
 
-export type DiffKind = "added" | "removed" | "modified" | "meta_changed";
+export type DiffKind = "added" | "removed" | "modified" | "meta_changed" | "annotation_changed";
 
 export interface BlockDiffItem {
   kind: DiffKind;

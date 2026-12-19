@@ -25,6 +25,7 @@ mod tests {
             schema_version: CURRENT_SCHEMA_VERSION.to_string(),
             doc_id: "doc-test-001".to_string(),
             rev: 1,
+            annotations: Vec::new(),
             meta: DocumentMeta {
                 title: "测试文档".to_string(),
                 ..Default::default()
@@ -61,6 +62,7 @@ mod tests {
             schema_version: String::new(),
             doc_id: String::new(),
             rev: 0,
+            annotations: Vec::new(),
             meta: DocumentMeta {
                 title: "自动补全".to_string(),
                 ..Default::default()
@@ -215,6 +217,122 @@ mod tests {
             DocPatchOp::DeleteBlock { block_id: "b1".into() },
         ]);
         assert!(matches!(result, Err(DocError::Validation(_))));
+        assert_eq!(doc, before);
+    }
+
+    fn annotation(id: &str, block_id: &str) -> DocAnnotation {
+        DocAnnotation {
+            id: id.into(), block_id: block_id.into(), quote: "selected text".into(),
+            prefix: Some("before".into()), suffix: Some("after".into()),
+            comment: "Review this".into(), status: AnnotationStatus::Open,
+            resolution: None, created_at_ms: 0, updated_at_ms: 0,
+        }
+    }
+
+    #[test]
+    fn annotations_canonicalize_validate_and_allow_dangling_targets() {
+        let mut doc = sample_doc();
+        doc.annotations = vec![annotation("same", "b1"), annotation("same", "deleted"), annotation("", "deleted")];
+        canonicalize_document(&mut doc);
+        assert_eq!(doc.annotations[0].id, "same");
+        for ann in &doc.annotations[1..] {
+            assert_eq!(ann.id.len(), 16);
+            assert!(ann.id.starts_with("ann_"));
+            assert!(ann.id[4..].bytes().all(|b| b.is_ascii_hexdigit()));
+        }
+        assert_ne!(doc.annotations[1].id, doc.annotations[2].id);
+        assert!(validate_document(&doc).is_ok(), "dangling annotations must be accepted");
+
+        doc.annotations[0].id.clear();
+        doc.annotations[0].block_id = "  ".into();
+        doc.annotations[0].comment = " \n ".into();
+        doc.annotations[2].id = doc.annotations[1].id.clone();
+        let issues = validate_document(&doc).unwrap_err();
+        for path in ["annotations[0].id", "annotations[0].block_id", "annotations[0].comment", "annotations[2].id"] {
+            assert!(issues.iter().any(|issue| issue.path == path), "missing {path}");
+        }
+    }
+
+    #[test]
+    fn annotation_json_defaults_and_without_annotations_preserve_original() {
+        let mut doc = sample_doc();
+        let legacy = serde_json::to_value(&doc).unwrap();
+        assert!(legacy.get("annotations").is_none());
+        assert!(serde_json::from_value::<Document>(legacy).unwrap().annotations.is_empty());
+        let minimal: DocAnnotation = serde_json::from_value(serde_json::json!({
+            "block_id": "b1", "comment": "Review"
+        })).unwrap();
+        assert_eq!(minimal.status, AnnotationStatus::Open);
+        assert_eq!(minimal.created_at_ms, 0);
+        doc.annotations.push(annotation("a1", "b1"));
+        let original = doc.clone();
+        let clean = doc.without_annotations();
+        assert_eq!(doc, original);
+        assert!(clean.annotations.is_empty());
+        assert_eq!(clean.blocks, original.blocks);
+        assert_eq!(clean.meta, original.meta);
+        assert!(serde_json::to_value(&clean).unwrap().get("annotations").is_none());
+    }
+
+    #[test]
+    fn annotation_patch_crud_nullable_resolution_and_timestamps() {
+        let mut doc = sample_doc();
+        apply_patch(&mut doc, Some(1), vec![DocPatchOp::AddAnnotation { annotation: annotation("a1", "b1") }]).unwrap();
+        assert_eq!(doc.rev, 2);
+        assert!(doc.annotations[0].created_at_ms > 0);
+        assert!(doc.annotations[0].updated_at_ms >= doc.annotations[0].created_at_ms);
+
+        let update: DocPatchOp = serde_json::from_value(serde_json::json!({
+            "op": "update_annotation", "annotation_id": "a1", "comment": "Revised",
+            "status": "resolved", "resolution": "Fixed"
+        })).unwrap();
+        apply_patch(&mut doc, Some(2), vec![update]).unwrap();
+        assert_eq!(doc.annotations[0].comment, "Revised");
+        assert_eq!(doc.annotations[0].status, AnnotationStatus::Resolved);
+        assert_eq!(doc.annotations[0].resolution.as_deref(), Some("Fixed"));
+        let unchanged: DocPatchOp = serde_json::from_value(serde_json::json!({"op":"update_annotation", "annotation_id":"a1"})).unwrap();
+        assert!(serde_json::to_value(&unchanged).unwrap().get("resolution").is_none());
+        apply_patch(&mut doc, Some(3), vec![unchanged]).unwrap();
+        assert_eq!(doc.annotations[0].resolution.as_deref(), Some("Fixed"));
+        let clear: DocPatchOp = serde_json::from_value(serde_json::json!({"op":"update_annotation", "annotation_id":"a1", "resolution":null})).unwrap();
+        assert!(serde_json::to_value(&clear).unwrap()["resolution"].is_null());
+        apply_patch(&mut doc, Some(4), vec![clear]).unwrap();
+        assert!(doc.annotations[0].resolution.is_none());
+        apply_patch(&mut doc, Some(5), vec![
+            DocPatchOp::DeleteBlock { block_id: "b1".into() },
+            DocPatchOp::ResolveAnnotation { annotation_id: "a1".into(), resolution: Some("Done".into()) },
+        ]).unwrap();
+        assert_eq!(doc.annotations[0].resolution.as_deref(), Some("Done"));
+        apply_patch(&mut doc, Some(6), vec![DocPatchOp::DeleteAnnotation { annotation_id: "a1".into() }]).unwrap();
+        assert!(doc.annotations.is_empty());
+        apply_patch(&mut doc, Some(7), vec![DocPatchOp::AddAnnotation { annotation: annotation("", "deleted") }]).unwrap();
+        assert!(doc.annotations[0].id.starts_with("ann_"));
+    }
+
+    #[test]
+    fn annotation_patch_rolls_back_on_duplicate_invalid_missing_or_stale_revision() {
+        let mut doc = sample_doc();
+        doc.annotations.push(annotation("a1", "b1"));
+        let before = doc.clone();
+        let duplicate = apply_patch(&mut doc, Some(1), vec![
+            DocPatchOp::AddAnnotation { annotation: annotation("a1", "b2") },
+            DocPatchOp::DeleteAnnotation { annotation_id: "a1".into() },
+        ]);
+        assert!(matches!(duplicate, Err(DocError::Validation(_))));
+        assert_eq!(doc, before);
+        let invalid = apply_patch(&mut doc, Some(1), vec![DocPatchOp::UpdateAnnotation {
+            annotation_id: "a1".into(), comment: Some("  ".into()), status: None, resolution: None,
+        }]);
+        assert!(matches!(invalid, Err(DocError::Validation(_))));
+        assert_eq!(doc, before);
+        let missing = apply_patch(&mut doc, Some(1), vec![
+            DocPatchOp::DeleteAnnotation { annotation_id: "a1".into() },
+            DocPatchOp::ResolveAnnotation { annotation_id: "missing".into(), resolution: None },
+        ]);
+        assert!(matches!(missing, Err(DocError::NotFound(_))));
+        assert_eq!(doc, before);
+        let stale = apply_patch(&mut doc, Some(0), vec![DocPatchOp::DeleteAnnotation { annotation_id: "a1".into() }]);
+        assert!(matches!(stale, Err(DocError::Conflict { .. })));
         assert_eq!(doc, before);
     }
 

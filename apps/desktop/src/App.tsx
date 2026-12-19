@@ -21,6 +21,7 @@ import {
   AlignJustify,
   AlignLeft,
   AlignRight,
+  AlertCircle,
   AppWindow,
   ArrowDown,
   ArrowUp,
@@ -82,17 +83,22 @@ import {
 } from "lucide-react";
 import { docToTiptap, tiptapToBlocks } from "./converter";
 import {
+  ANNOTATION_PLUGIN_KEY,
+  AnnotationHighlight,
   CustomImage,
   CustomTable,
   CustomTableCell,
   CustomTableHeader,
   DocumentAttributes,
+  findAnnotationBlock,
+  findAnnotationRange,
   TocBlock,
 } from "./editorExtensions";
 import { markdownToTiptapNodes } from "./markdownImport";
 import type {
   AgentApiInfo,
   Block,
+  DocAnnotation,
   DocDiff,
   DocSnapshotSummary,
   DocumentModel,
@@ -104,12 +110,26 @@ import type {
   LarkSearchItem,
   LarkSyncResult,
   LoadedDocPayload,
+  PairingDecision,
+  PendingPairing,
   RecentDocItem,
   StructuralTemplateMeta,
+  TrustedAgentInfo,
 } from "./types";
 
 type RibbonTab = "home" | "insert";
 type SaveState = "saved" | "saving" | "error";
+type RightPanel = "preview" | "history" | null;
+
+interface AnnotationSelection {
+  tabId: string;
+  blockId: string;
+  quote: string;
+  prefix: string;
+  suffix: string;
+  top: number;
+  left: number;
+}
 
 interface TabEntry {
   id: string;
@@ -164,20 +184,32 @@ export default function App() {
   const [tabs, setTabs] = useState<TabEntry[]>([]);
   const [activeTabId, setActiveTabId] = useState<string>("");
   const [ribbonTab, setRibbonTab] = useState<RibbonTab>("home");
-  const [previewOpen, setPreviewOpen] = useState<boolean>(false);
-  const [previewWidth, setPreviewWidth] = useState<number>(480);
+  const [rightPanel, setRightPanel] = useState<RightPanel>(null);
+  const previewOpen = rightPanel === "preview";
+  const [annotationFilter, setAnnotationFilter] = useState<"open" | "resolved">("open");
+  const [activeAnnotationId, setActiveAnnotationId] = useState<string | null>(null);
+  const [annotationSelection, setAnnotationSelection] = useState<AnnotationSelection | null>(null);
+  const [annotationDraft, setAnnotationDraft] = useState<AnnotationSelection | null>(null);
+  const [annotationComment, setAnnotationComment] = useState("");
+  const [previewWidth, setPreviewWidth] = useState<number>(() => Math.min(400, Math.max(300, Math.round(window.innerWidth * 0.4))));
   const [resizingPreview, setResizingPreview] = useState<boolean>(false);
   const [fileMenuOpen, setFileMenuOpen] = useState<boolean>(false);
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(true);
-  const [historyOpen, setHistoryOpen] = useState<boolean>(false);
   const [historyList, setHistoryList] = useState<DocSnapshotSummary[]>([]);
   const [recentDocs, setRecentDocs] = useState<RecentDocItem[]>([]);
   const [structuralTemplates, setStructuralTemplates] = useState<StructuralTemplateMeta[]>([]);
   const [agentApi, setAgentApi] = useState<AgentApiInfo | null>(null);
+  const [pendingPairings, setPendingPairings] = useState<PendingPairing[]>([]);
+  const [trustedAgents, setTrustedAgents] = useState<TrustedAgentInfo[]>([]);
+  const [agentManagerOpen, setAgentManagerOpen] = useState(false);
+  const [pairingBusy, setPairingBusy] = useState(false);
+  const [revokingAgentId, setRevokingAgentId] = useState<string | null>(null);
+  const agentRefreshSeq = useRef(0);
   const [previewHtml, setPreviewHtml] = useState<string>("");
   const [saveState, setSaveState] = useState<SaveState>("saved");
   const [zoomPercent, setZoomPercent] = useState<number>(100);
   const [colorOpen, setColorOpen] = useState<boolean>(false);
+  const [colorPosition, setColorPosition] = useState({ top: 0, left: 0 });
   const [findOpen, setFindOpen] = useState<boolean>(false);
   const [findText, setFindText] = useState<string>("");
   const [replaceText, setReplaceText] = useState<string>("");
@@ -220,6 +252,10 @@ export default function App() {
   const [blockAnchors, setBlockAnchors] = useState<
     { id: string; index: number; top: number; type: string }[]
   >([]);
+  const [annotationLayout, setAnnotationLayout] = useState<{
+    positions: Record<string, number>;
+    minHeight: number;
+  } | null>(null);
   const [mermaidSvgs, setMermaidSvgs] = useState<{ id: string; svg: string }[]>([]);
   const [dragState, setDragState] = useState<{
     tabId: string;
@@ -239,10 +275,17 @@ export default function App() {
   const suppressUpdateRef = useRef<boolean>(false);
   const tabElementsRef = useRef<Map<string, HTMLDivElement>>(new Map());
   const paperRef = useRef<HTMLDivElement | null>(null);
+  const paperStageRef = useRef<HTMLDivElement | null>(null);
+  const annotationsRailRef = useRef<HTMLElement | null>(null);
+  const annotationLayerRef = useRef<HTMLDivElement | null>(null);
+  const annotationCardRefs = useRef(new Map<string, HTMLElement>());
   const mergeTimerRef = useRef<number | null>(null);
   const justInitRef = useRef<boolean>(true);
   const closingWindowRef = useRef(false);
   const workspaceSeqRef = useRef(0);
+  const locatingAnnotationRef = useRef(false);
+  const annotationsRef = useRef<DocAnnotation[]>([]);
+  const activeAnnotationIdRef = useRef<string | null>(null);
 
   tabsRef.current = tabs;
   activeTabIdRef.current = activeTabId;
@@ -252,6 +295,8 @@ export default function App() {
     [tabs, activeTabId]
   );
   const doc = activeTab?.doc ?? null;
+  annotationsRef.current = doc?.annotations ?? [];
+  activeAnnotationIdRef.current = activeAnnotationId;
   const docPath = activeTab?.path ?? "";
   const docPathRef = useRef<string>("");
   docPathRef.current = docPath;
@@ -328,6 +373,10 @@ export default function App() {
       Subscript,
       Superscript,
       Placeholder.configure({ placeholder: "在此处直接输入正文，输入 / 唤起快捷插入..." }),
+      AnnotationHighlight.configure({
+        getAnnotations: () => annotationsRef.current,
+        getActiveId: () => activeAnnotationIdRef.current,
+      }),
     ],
     content: "",
     onSelectionUpdate: ({ editor: ed }) => {
@@ -335,6 +384,38 @@ export default function App() {
       const { from, to } = ed.state.selection;
       if (to > from) {
         setSelectionChars(ed.state.doc.textBetween(from, to, "").replace(/\s+/g, "").length);
+        const quote = ed.state.doc.textBetween(from, to, "\n", "\n");
+        if (quote.trim() && !locatingAnnotationRef.current) {
+          const { $from } = ed.state.selection;
+          let depth = $from.depth;
+          while (depth > 0 && !$from.node(depth).attrs.blockId) depth -= 1;
+          const start = depth > 0 ? $from.start(depth) : 0;
+          const end = depth > 0 ? $from.end(depth) : ed.state.doc.content.size;
+          const blockId = (depth > 0 ? $from.node(depth).attrs.blockId : null) ||
+            tabsRef.current.find((tab) => tab.id === activeTabIdRef.current)?.doc.blocks[0]?.id || "doc";
+          let left = 8;
+          let top = 8;
+          try {
+            const rect = ed.view.coordsAtPos(to);
+            left = Math.max(8, Math.min(window.innerWidth - 110, rect.left - 40));
+            top = Math.max(8, Math.min(window.innerHeight - 42, rect.bottom + 8));
+          } catch {
+            const rect = ed.view.dom.getBoundingClientRect();
+            left = Math.max(8, Math.min(window.innerWidth - 110, rect.left));
+            top = Math.max(8, Math.min(window.innerHeight - 42, rect.top));
+          }
+          setAnnotationSelection({
+            tabId: activeTabIdRef.current,
+            blockId: String(blockId),
+            quote,
+            prefix: ed.state.doc.textBetween(start, from, "\n", "\n").slice(-16),
+            suffix: to <= end ? ed.state.doc.textBetween(to, end, "\n", "\n").slice(0, 16) : "",
+            top,
+            left,
+          });
+        } else {
+          setAnnotationSelection(null);
+        }
         const ps = painterStyleRef.current;
         if (ps) {
           let chain = ed.chain().focus().unsetAllMarks();
@@ -352,6 +433,7 @@ export default function App() {
         }
       } else {
         setSelectionChars(0);
+        setAnnotationSelection(null);
       }
     },
     onUpdate: ({ editor: ed }) => {
@@ -375,6 +457,18 @@ export default function App() {
       scheduleAutoSave(nextDoc, curTab.path);
     },
   });
+
+  useEffect(() => {
+    if (editor && !editor.isDestroyed) {
+      editor.view.dispatch(editor.state.tr.setMeta(ANNOTATION_PLUGIN_KEY, Date.now()));
+    }
+  }, [editor, doc?.annotations, activeAnnotationId, activeTabId]);
+
+  useEffect(() => {
+    setActiveAnnotationId(null);
+    setAnnotationSelection(null);
+    setAnnotationDraft(null);
+  }, [activeTabId]);
 
   const setEditorDocSilently = useCallback(
     (targetDoc: DocumentModel) => {
@@ -601,6 +695,58 @@ export default function App() {
     return () => { cancelled = true; };
   }, [editor, setEditorDocSilently, refreshHistory]);
 
+  const refreshAgentState = useCallback(async () => {
+    const seq = ++agentRefreshSeq.current;
+    const [pending, agents] = await Promise.all([
+      invoke<PendingPairing[]>("list_pending_pairings"),
+      invoke<TrustedAgentInfo[]>("list_trusted_agents"),
+    ]);
+    if (seq === agentRefreshSeq.current) {
+      setPendingPairings(Array.isArray(pending) ? pending : []);
+      setTrustedAgents(Array.isArray(agents) ? agents : []);
+    }
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    let stop: (() => void) | undefined;
+    const refresh = () => { void refreshAgentState().catch(() => {}); };
+    refresh();
+    listen("agent:pair-request", refresh).then((unlisten) => {
+      if (!active) unlisten();
+      else { stop = unlisten; refresh(); }
+    }).catch(() => {});
+    return () => { active = false; agentRefreshSeq.current++; stop?.(); };
+  }, [refreshAgentState]);
+
+  useEffect(() => {
+    if (!pendingPairings.length) return;
+    const expiresAt = Math.min(...pendingPairings.map((pairing) => pairing.expires_at_ms));
+    const timer = window.setTimeout(() => { void refreshAgentState().catch(() => {}); }, Math.max(100, expiresAt - Date.now() + 100));
+    return () => window.clearTimeout(timer);
+  }, [pendingPairings, refreshAgentState]);
+
+  const decideAgentPairing = async (pairId: string, decision: PairingDecision) => {
+    setPairingBusy(true);
+    try {
+      await invoke("decide_pairing", { pairId, decision });
+      await refreshAgentState();
+    } catch (err) {
+      setToast({ msg: `处理连接请求失败: ${String(err)}`, isError: true });
+      void refreshAgentState().catch(() => {});
+    } finally { setPairingBusy(false); }
+  };
+
+  const revokeAgent = async (id: string) => {
+    setRevokingAgentId(id);
+    try {
+      await invoke("revoke_trusted_agent", { id });
+      await refreshAgentState();
+    } catch (err) {
+      setToast({ msg: `撤销 Agent 失败: ${String(err)}`, isError: true });
+    } finally { setRevokingAgentId(null); }
+  };
+
   // Apply a tab's content only after React has committed the active tab.
   // Checking editor.isEmpty here can restore the previous document when a blank
   // tab is created and the editor update arrives before the tab state update.
@@ -618,48 +764,108 @@ export default function App() {
   }, [toast]);
 
   const measureBlockAnchors = useCallback(() => {
-    if (!doc || !paperRef.current) {
+    const paperEl = paperRef.current;
+    const stageEl = paperStageRef.current;
+    if (!doc || !paperEl || !stageEl) {
       setBlockAnchors((prev) => prev.length === 0 ? prev : []);
+      setAnnotationLayout((prev) => prev === null ? prev : null);
       return;
     }
-    const paperEl = paperRef.current;
     const tiptapEl = paperEl.querySelector(".tiptap");
     if (!tiptapEl) return;
 
-    const paperRect = paperEl.getBoundingClientRect();
-    const scale = zoomPercent / 100 || 1;
+    const stageRect = stageEl.getBoundingClientRect();
     const children = Array.from(tiptapEl.children) as HTMLElement[];
+    const blockPositions = new Map<string, number>();
+    const blockIndexes = new Map(doc.blocks.map((block, index) => [block.id, index]));
+    editor?.state.doc.descendants((node, position) => {
+      if (typeof node.attrs.blockId === "string" && !blockPositions.has(node.attrs.blockId)) {
+        blockPositions.set(node.attrs.blockId, position);
+      }
+    });
+    const blockElement = (blockId: string): HTMLElement | null => {
+      const position = blockPositions.get(blockId);
+      const node = position === undefined ? null : editor?.view.nodeDOM(position);
+      if (node instanceof HTMLElement && paperEl.contains(node)) return node;
+      const index = blockIndexes.get(blockId);
+      return index === undefined ? null : children[index] ?? null;
+    };
 
     const next: { id: string; index: number; top: number; type: string }[] = [];
     let minNextTop = 0;
     doc.blocks.forEach((blk, idx) => {
-      const child = children[idx];
+      const child = blockElement(blk.id);
       if (!child) return;
-      const rawTop = (child.getBoundingClientRect().top - paperRect.top) / scale;
+      // CSS zoom changes the paper's layout size, so both rects are already in
+      // the same unscaled stage coordinates used by the two margin rails.
+      const rawTop = child.getBoundingClientRect().top - stageRect.top - stageEl.clientTop;
       const top = Math.max(rawTop, minNextTop);
-      minNextTop = top + 22;
+      minNextTop = top + 24;
       next.push({ id: blk.id, index: idx, top, type: blk.type });
     });
     setBlockAnchors((prev) => prev.length === next.length && prev.every((item, i) =>
       item.id === next[i].id && item.index === next[i].index && item.top === next[i].top && item.type === next[i].type
     ) ? prev : next);
-  }, [doc, zoomPercent]);
 
-  useEffect(() => {
+    const layer = annotationLayerRef.current;
+    // jsdom and other layoutless environments return zero rects. In that case
+    // leave cards in normal flex flow instead of placing them on top of one another.
+    if (!layer || !stageRect.width || !paperEl.getBoundingClientRect().width || !layer.getBoundingClientRect().width) {
+      setAnnotationLayout((prev) => prev === null ? prev : null);
+      return;
+    }
+    const layerRect = layer.getBoundingClientRect();
+    const marks = Array.from(paperEl.querySelectorAll<HTMLElement>(".doc-annotation-mark[data-annotation-id]"));
+    const desired = (doc.annotations ?? [])
+      .filter((annotation) => annotation.status === annotationFilter)
+      .map((annotation, index) => {
+        const mark = marks.find((element) => element.dataset.annotationId === annotation.id);
+        const anchor = mark ?? blockElement(annotation.block_id);
+        return {
+          id: annotation.id,
+          index,
+          top: anchor ? Math.max(0, anchor.getBoundingClientRect().top - layerRect.top - layer.clientTop) : 0,
+        };
+      })
+      .sort((a, b) => a.top - b.top || a.index - b.index);
+    let bottom = -10;
+    const positions: Record<string, number> = {};
+    for (const item of desired) {
+      const top = Math.max(item.top, bottom + 10);
+      const height = annotationCardRefs.current.get(item.id)?.getBoundingClientRect().height || 110;
+      positions[item.id] = top;
+      bottom = top + height;
+    }
+    const minHeight = Math.max(0, bottom);
+    setAnnotationLayout((prev) => prev && prev.minHeight === minHeight &&
+      Object.keys(prev.positions).length === desired.length &&
+      desired.every((item) => prev.positions[item.id] === positions[item.id])
+      ? prev : { positions, minHeight });
+  }, [doc, editor, annotationFilter, zoomPercent]);
+
+  useLayoutEffect(() => {
+    measureBlockAnchors();
     const raf = window.requestAnimationFrame(() => measureBlockAnchors());
-    const tiptapEl = paperRef.current?.querySelector(".tiptap");
+    const paperEl = paperRef.current;
+    const tiptapEl = paperEl?.querySelector(".tiptap");
     const ro =
-      typeof ResizeObserver !== "undefined" && tiptapEl
+      typeof ResizeObserver !== "undefined" && (paperEl || tiptapEl)
         ? new ResizeObserver(() => measureBlockAnchors())
         : null;
+    if (ro && paperEl) ro.observe(paperEl);
     if (ro && tiptapEl) ro.observe(tiptapEl);
+    if (ro && paperStageRef.current) ro.observe(paperStageRef.current);
+    if (ro && annotationsRailRef.current) ro.observe(annotationsRailRef.current);
+    if (ro && tiptapEl) Array.from(tiptapEl.children).forEach((child) => ro.observe(child));
+    if (ro && paperEl) paperEl.querySelectorAll("img").forEach((image) => ro.observe(image));
+    if (ro) annotationCardRefs.current.forEach((card) => ro.observe(card));
     window.addEventListener("resize", measureBlockAnchors);
     return () => {
       window.cancelAnimationFrame(raf);
       ro?.disconnect();
       window.removeEventListener("resize", measureBlockAnchors);
     };
-  }, [measureBlockAnchors, sidebarOpen]);
+  }, [measureBlockAnchors, sidebarOpen, rightPanel, previewWidth, coverDataUri]);
 
   // 监听快捷键
   useEffect(() => {
@@ -669,11 +875,13 @@ export default function App() {
         setFindOpen((v) => !v);
       } else if (e.altKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === "p") {
         e.preventDefault();
-        setPreviewOpen((v) => !v);
+        setRightPanel((panel) => panel === "preview" ? null : "preview");
       } else if (e.key === "Escape") {
         setSlashOpen(false);
         setFileMenuOpen(false);
         setBlockMenu(null);
+        setAnnotationDraft(null);
+        setAnnotationSelection(null);
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -722,7 +930,7 @@ export default function App() {
       );
       if (current && safeIds.has(current.id)) setEditorDocSilently(payload.doc);
       refreshHistory();
-      if (safeIds.size > 0) setToast({ msg: `协同更新 (${payload.source}) · rev ${payload.doc.rev}` });
+      if (safeIds.size > 0) setToast({ msg: "文档已更新" });
     });
 
     const u2 = listen<LoadedDocPayload[]>("tabs:merge-incoming", (event) => {
@@ -962,9 +1170,97 @@ export default function App() {
     ta.style.position = "fixed";
     ta.style.opacity = "0";
     document.body.appendChild(ta);
-    ta.select();
-    document.execCommand("copy");
-    document.body.removeChild(ta);
+    try {
+      ta.select();
+      if (!document.execCommand("copy")) throw new Error("剪贴板不可用");
+    } finally {
+      document.body.removeChild(ta);
+    }
+  };
+
+  const changeAnnotations = (update: (annotations: DocAnnotation[]) => DocAnnotation[]) => {
+    const tab = tabsRef.current.find((entry) => entry.id === activeTabIdRef.current);
+    if (!tab) return;
+    const nextDoc = { ...tab.doc, rev: tab.doc.rev + 1, annotations: update(tab.doc.annotations ?? []) };
+    scheduleAutoSave(nextDoc, tab.path);
+    const nextTabs = tabsRef.current.map((entry) => entry.id === tab.id ? { ...entry, doc: nextDoc } : entry);
+    tabsRef.current = nextTabs;
+    setTabs(nextTabs);
+  };
+
+  const createAnnotation = () => {
+    const comment = annotationComment.trim();
+    if (!annotationDraft || !comment || annotationDraft.tabId !== activeTabIdRef.current) return;
+    const now = Date.now();
+    const annotation: DocAnnotation = {
+      id: crypto.randomUUID(),
+      block_id: annotationDraft.blockId,
+      quote: annotationDraft.quote,
+      prefix: annotationDraft.prefix || null,
+      suffix: annotationDraft.suffix || null,
+      comment,
+      status: "open",
+      created_at_ms: now,
+      updated_at_ms: now,
+    };
+    changeAnnotations((annotations) => [...annotations, annotation]);
+    setActiveAnnotationId(annotation.id);
+    setAnnotationDraft(null);
+    setAnnotationSelection(null);
+    setAnnotationComment("");
+    setAnnotationFilter("open");
+    window.requestAnimationFrame(() => annotationCardRefs.current.get(annotation.id)?.scrollIntoView?.({
+      behavior: "smooth", block: "nearest", inline: "nearest",
+    }));
+    setToast({ msg: "已添加批注" });
+  };
+
+  const activateAnnotationMark = (event: ReactMouseEvent<HTMLDivElement>) => {
+    const target = event.target;
+    if (!(target instanceof Element)) return;
+    const mark = target.closest<HTMLElement>(".doc-annotation-mark[data-annotation-id]");
+    if (!mark || !event.currentTarget.contains(mark)) return;
+    const annotation = annotationsRef.current.find((item) => item.id === mark.dataset.annotationId);
+    if (!annotation) return;
+    setActiveAnnotationId(annotation.id);
+    setAnnotationFilter(annotation.status);
+    setAnnotationSelection(null);
+    window.requestAnimationFrame(() => annotationCardRefs.current.get(annotation.id)?.scrollIntoView?.({
+      behavior: "smooth", block: "nearest", inline: "nearest",
+    }));
+  };
+
+  const locateAnnotation = (annotation: DocAnnotation) => {
+    if (!editor) return;
+    const range = findAnnotationRange(editor.state.doc, annotation);
+    const block = findAnnotationBlock(editor.state.doc, annotation.block_id);
+    setActiveAnnotationId(annotation.id);
+    setAnnotationSelection(null);
+    if (range) {
+      locatingAnnotationRef.current = true;
+      editor.commands.setTextSelection(range);
+      locatingAnnotationRef.current = false;
+      const dom = editor.view.domAtPos(range.from).node;
+      const element = dom instanceof HTMLElement ? dom : dom.parentElement;
+      element?.scrollIntoView?.({ behavior: "smooth", block: "center" });
+      editor.view.focus();
+    } else if (block) {
+      const dom = editor.view.nodeDOM(block.pos);
+      if (dom instanceof HTMLElement) dom.scrollIntoView?.({ behavior: "smooth", block: "center" });
+    } else {
+      setToast({ msg: "未找到批注位置", isError: true });
+    }
+  };
+
+  const copyAnnotations = async () => {
+    const open = annotationsRef.current.filter((annotation) => annotation.status === "open")
+      .map(({ id, block_id, quote, comment }) => ({ id, block_id, quote, comment }));
+    try {
+      await copyTextToClipboard(JSON.stringify(open, null, 2));
+      setToast({ msg: "已复制批注" });
+    } catch (err) {
+      setToast({ msg: `复制失败: ${String(err)}`, isError: true });
+    }
   };
 
   const handleCopyPath = async (pathToCopy: string) => {
@@ -973,7 +1269,7 @@ export default function App() {
       return;
     }
     await copyTextToClipboard(pathToCopy);
-    setToast({ msg: `已复制 JSON 路径: ${pathToCopy}` });
+    setToast({ msg: "已复制路径" });
   };
 
   const handleCopyBlockId = async (blockId: string) => {
@@ -1007,7 +1303,7 @@ export default function App() {
       const res = await invoke<LoadedDocPayload | null>("open_json_dialog");
       if (!res) return;
       openPayloadInTab(res, true);
-      setToast({ msg: `已在新标签打开: ${res.path}` });
+      setToast({ msg: "已打开文档" });
     } catch (err) {
       setToast({ msg: `打开失败: ${String(err)}`, isError: true });
     }
@@ -1037,7 +1333,7 @@ export default function App() {
     try {
       const res = await invoke<LoadedDocPayload>("apply_structural_template", { templateId });
       openPayloadInTab(res, true);
-      setToast({ msg: `已新建结构文档: ${res.path}` });
+      setToast({ msg: "已新建文档" });
     } catch (err) {
       setToast({ msg: `创建失败: ${String(err)}`, isError: true });
     }
@@ -1314,7 +1610,7 @@ export default function App() {
         setLarkImportUrl("");
         setLarkProgress(null);
       }, 300);
-      setToast({ msg: `已从飞书导入并生成本地 JSON: ${res.path}` });
+      setToast({ msg: "已从飞书导入" });
     } catch (err) {
       setLarkProgress(null);
       setToast({ msg: `飞书导入失败: ${String(err)}`, isError: true });
@@ -1485,7 +1781,7 @@ export default function App() {
           ],
         })
         .run();
-      setToast({ msg: `已插入本地附件: ${picked.name}（发飞书时自动上传）` });
+      setToast({ msg: "已插入附件" });
     } catch (err) {
       setToast({ msg: `插入附件失败: ${String(err)}`, isError: true });
     }
@@ -1543,7 +1839,7 @@ export default function App() {
       });
       if (!res) return;
       setToast({
-        msg: `导出 ${format.toUpperCase()} 成功 (${res.bytes} 字节): ${res.path}`,
+        msg: `已导出 ${format.toUpperCase()}`,
         openPath: res.path,
       });
     } catch (err) {
@@ -1593,7 +1889,7 @@ export default function App() {
           ],
         })
         .run();
-      setToast({ msg: "已插入双栏并排图片（同步飞书自动转为 <grid>）" });
+      setToast({ msg: "已插入并排图片" });
     } catch (err) {
       setToast({ msg: `插入并排图片失败: ${String(err)}`, isError: true });
     }
@@ -1706,26 +2002,44 @@ export default function App() {
 
   const handleReplaceAll = () => {
     if (!editor || !activeTab || !findText) return;
-    const escaped = findText.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const regex = new RegExp(escaped, "g");
     let count = 0;
-
-    const nextBlocks = activeTab.doc.blocks.map((blk) => {
-      if ("inlines" in blk && Array.isArray(blk.inlines)) {
-        return {
-          ...blk,
-          inlines: blk.inlines.map((inl) => {
-            if (inl.type === "text") {
-              const matches = inl.text.match(regex);
-              if (matches) count += matches.length;
-              return { ...inl, text: inl.text.replace(regex, replaceText) };
-            }
-            return inl;
-          }),
-        };
-      }
-      return blk;
+    const replaceInlines = (inlines: Inline[]): Inline[] => inlines.map((inline) => {
+      if (inline.type !== "text") return inline;
+      const parts = inline.text.split(findText);
+      count += parts.length - 1;
+      return parts.length > 1 ? { ...inline, text: parts.join(replaceText) } : inline;
     });
+    const replaceBlocks = (blocks: Block[]): Block[] => blocks.map((block): Block => {
+      switch (block.type) {
+        case "heading":
+        case "paragraph":
+        case "quote":
+          return { ...block, inlines: replaceInlines(block.inlines) };
+        case "list":
+          return { ...block, items: block.items.map((item) => ({
+            ...item,
+            inlines: replaceInlines(item.inlines),
+            ...(item.children ? { children: replaceBlocks(item.children) } : {}),
+          })) };
+        case "callout":
+          return { ...block, blocks: replaceBlocks(block.blocks) };
+        case "table": {
+          const replaceRows = (rows: typeof block.rows) => rows.map((row) => ({
+            ...row, cells: row.cells.map((cell) => ({ ...cell, inlines: replaceInlines(cell.inlines) })),
+          }));
+          return { ...block, ...(block.headers ? { headers: replaceRows(block.headers) } : {}), rows: replaceRows(block.rows) };
+        }
+        case "grid":
+          return { ...block, columns: block.columns.map((column) => ({ ...column, blocks: replaceBlocks(column.blocks) })) };
+        default:
+          return block;
+      }
+    });
+    const nextBlocks = replaceBlocks(activeTab.doc.blocks);
+    if (!count) {
+      setToast({ msg: `未找到「${findText}」` });
+      return;
+    }
 
     const nextDoc: DocumentModel = {
       ...activeTab.doc,
@@ -1752,8 +2066,7 @@ export default function App() {
   const docStats = useMemo(() => {
     const text = editor ? editor.getText() : "";
     const chars = text.replace(/\s+/g, "").length;
-    const minutes = Math.max(1, Math.ceil(chars / 350));
-    return { chars, blocks: doc?.blocks.length ?? 0, minutes };
+    return { chars };
   }, [editor, doc]);
 
   const scrollToHeading = (headingIndex: number) => {
@@ -1780,6 +2093,9 @@ export default function App() {
   const lockedBlocks = Array.isArray(doc.meta.custom?.locked_blocks)
     ? (doc.meta.custom?.locked_blocks as string[])
     : [];
+  const annotations = doc.annotations ?? [];
+  const openAnnotationCount = annotations.filter((annotation) => annotation.status === "open").length;
+  const resolvedAnnotationCount = annotations.length - openAnnotationCount;
   const pageHeader =
     typeof doc.meta.custom?.page_header === "string" ? doc.meta.custom.page_header : "";
   const pageFooter =
@@ -1807,7 +2123,7 @@ export default function App() {
           onMouseDown={handleTitlebarMouseDown}
           title="拖动窗口；双击最大化或还原"
         >
-          <span className="brand-dot">J2</span>
+          <img className="brand-dot" src="/app-icon.png" alt="" draggable={false} />
           <span>Json2docx</span>
         </div>
 
@@ -1964,8 +2280,8 @@ export default function App() {
           </div>
 
           <span className={`autosave-pill ${saveState}`}>
-            <CheckCircle2 size={12} />
-            {saveState === "saving" ? "自动保存中" : `自动保存 · rev ${doc.rev}`}
+            {saveState === "error" ? <AlertCircle size={12} /> : <CheckCircle2 size={12} />}
+            {saveState === "error" ? "保存失败" : saveState === "saving" ? "保存中" : "已保存"}
           </span>
 
           <button
@@ -2019,20 +2335,6 @@ export default function App() {
         </div>
 
         <div className="menubar-right">
-          <button
-            className="icon-btn"
-            title="从飞书链接导入并解析为本地 JSON"
-            onClick={() => setLarkImportOpen(true)}
-          >
-            <CloudDownload size={14} />
-          </button>
-          <button
-            className="icon-btn"
-            title="导出 DOCX"
-            onClick={() => handleExport("docx")}
-          >
-            <FileDown size={14} />
-          </button>
           <button
             className="share-lark-copy-btn"
             disabled={larkBusy}
@@ -2094,14 +2396,6 @@ export default function App() {
                   >
                     <Paintbrush size={18} color={painterStyle ? "#2563eb" : "#d97706"} />
                     <span>格式刷</span>
-                  </button>
-                  <button
-                    className="ribbon-big-btn"
-                    title="复制当前 JSON 完整路径"
-                    onClick={() => handleCopyPath(docPath)}
-                  >
-                    <Copy size={18} color="#2563eb" />
-                    <span>复制路径</span>
                   </button>
                   <button
                     className="ribbon-big-btn"
@@ -2199,12 +2493,19 @@ export default function App() {
                         <button
                           className="icon-btn"
                           title="文字颜色"
-                          onClick={() => setColorOpen((v) => !v)}
+                          onClick={(event) => {
+                            const rect = event.currentTarget.getBoundingClientRect();
+                            setColorPosition({
+                              top: Math.max(8, Math.min(window.innerHeight - 90, rect.bottom + 6)),
+                              left: Math.max(8, Math.min(window.innerWidth - 174, rect.left)),
+                            });
+                            setColorOpen((v) => !v);
+                          }}
                         >
                           <Palette size={14} />
                         </button>
                         {colorOpen && (
-                          <div className="color-popover" onMouseLeave={() => setColorOpen(false)}>
+                          <div className="color-popover" style={colorPosition} onMouseLeave={() => setColorOpen(false)}>
                             {TEXT_COLORS.map((c) => (
                               <button
                                 key={c}
@@ -2313,43 +2614,35 @@ export default function App() {
                     onClick={() => editor.chain().focus().setParagraph().run()}
                   >
                     <span style={{ fontSize: 13 }}>正文</span>
-                    <span style={{ fontSize: 10, color: "#94a3b8" }}>常规</span>
                   </button>
                   <button
                     className={`style-card-btn ${editor.isActive("heading", { level: 1 }) ? "active" : ""}`}
                     onClick={() => editor.chain().focus().toggleHeading({ level: 1 }).run()}
                   >
                     <span style={{ fontSize: 15, fontWeight: 700 }}>标题 1</span>
-                    <span style={{ fontSize: 10, color: "#94a3b8" }}>H1</span>
                   </button>
                   <button
                     className={`style-card-btn ${editor.isActive("heading", { level: 2 }) ? "active" : ""}`}
                     onClick={() => editor.chain().focus().toggleHeading({ level: 2 }).run()}
                   >
                     <span style={{ fontSize: 13.5, fontWeight: 700 }}>标题 2</span>
-                    <span style={{ fontSize: 10, color: "#94a3b8" }}>H2</span>
                   </button>
                   <button
                     className={`style-card-btn ${editor.isActive("heading", { level: 3 }) ? "active" : ""}`}
                     onClick={() => editor.chain().focus().toggleHeading({ level: 3 }).run()}
                   >
                     <span style={{ fontSize: 12.5, fontWeight: 600 }}>标题 3</span>
-                    <span style={{ fontSize: 10, color: "#94a3b8" }}>H3</span>
                   </button>
                 </div>
 
                 <div className="ribbon-divider" />
 
                 <div className="ribbon-group">
-                  <button className="ribbon-big-btn" onClick={() => setFindOpen((v) => !v)}>
-                    <Search size={18} color="#475569" />
-                    <span>查找替换</span>
-                  </button>
                   <button
-                    className={`ribbon-big-btn ${historyOpen ? "active" : ""}`}
+                    className={`ribbon-big-btn ${rightPanel === "history" ? "active" : ""}`}
                     onClick={() => {
                       refreshHistory();
-                      setHistoryOpen((v) => !v);
+                      setRightPanel((panel) => panel === "history" ? null : "history");
                     }}
                   >
                     <History size={18} color="#2563eb" />
@@ -2467,128 +2760,6 @@ export default function App() {
         </div>
       )}
 
-      {/* 图片选中悬浮编辑气泡（不推挤 A4 纸） */}
-      {editor && inImage && activeImgAttrs && (
-        <div className="image-context-bar">
-          <strong>图片：</strong>
-          {[25, 50, 75, 100].map((wp) => (
-            <button
-              key={wp}
-              className={`table-ctx-btn ${
-                Number(activeImgAttrs.widthPercent) === wp ? "active" : ""
-              }`}
-              onClick={() =>
-                editor.chain().focus().updateAttributes("image", { widthPercent: wp }).run()
-              }
-            >
-              {wp}%
-            </button>
-          ))}
-          <span className="ctx-sep" />
-          {(
-            [
-              ["left", "左"],
-              ["center", "中"],
-              ["right", "右"],
-            ] as const
-          ).map(([al, lbl]) => (
-            <button
-              key={al}
-              className={`table-ctx-btn ${
-                (activeImgAttrs.align || "center") === al ? "active" : ""
-              }`}
-              onClick={() =>
-                editor.chain().focus().updateAttributes("image", { align: al }).run()
-              }
-            >
-              {lbl}
-            </button>
-          ))}
-          <span className="ctx-sep" />
-          <input
-            className="img-caption-input"
-            placeholder="输入图片标注/图注..."
-            value={String(activeImgAttrs.title || "")}
-            onChange={(e) =>
-              editor.chain().updateAttributes("image", { title: e.target.value }).run()
-            }
-          />
-          <button
-            className="table-ctx-btn"
-            title="与右侧新选图片并排显示"
-            onClick={handleMakeSelectedImageSideBySide}
-          >
-            <Columns2 size={12} /> 并排右图
-          </button>
-        </div>
-      )}
-
-      {/* 表格上下文工具条 */}
-      {editor && inTable && (
-        <div className="table-context-bar">
-          <strong>{inGridLayout ? "并排分栏：" : "表格操作："}</strong>
-          <button className="table-ctx-btn" onClick={() => editor.chain().focus().addRowBefore().run()}>
-            上方插行
-          </button>
-          <button className="table-ctx-btn" onClick={() => editor.chain().focus().addRowAfter().run()}>
-            下方插行
-          </button>
-          <button className="table-ctx-btn" onClick={() => editor.chain().focus().addColumnBefore().run()}>
-            左侧插列
-          </button>
-          <button className="table-ctx-btn" onClick={() => editor.chain().focus().addColumnAfter().run()}>
-            右侧插列
-          </button>
-          <button className="table-ctx-btn" onClick={() => editor.chain().focus().mergeCells().run()}>
-            合并单元格
-          </button>
-          <button className="table-ctx-btn" onClick={() => editor.chain().focus().splitCell().run()}>
-            拆分单元格
-          </button>
-          {!inGridLayout && (
-            <button
-              className="table-ctx-btn"
-              title="清空手动拖拽的列宽"
-              onClick={handleResetTableWidths}
-            >
-              重置等宽
-            </button>
-          )}
-          <button className="table-ctx-btn danger" onClick={() => editor.chain().focus().deleteRow().run()}>
-            删除行
-          </button>
-          <button className="table-ctx-btn danger" onClick={() => editor.chain().focus().deleteColumn().run()}>
-            删除列
-          </button>
-          <button className="table-ctx-btn danger" onClick={() => editor.chain().focus().deleteTable().run()}>
-            {inGridLayout ? "删除分栏" : "删除表格"}
-          </button>
-        </div>
-      )}
-
-      {findOpen && (
-        <div className="find-bar">
-          <input
-            className="find-input"
-            placeholder="查找内容..."
-            value={findText}
-            onChange={(e) => setFindText(e.target.value)}
-          />
-          <input
-            className="find-input"
-            placeholder="替换为..."
-            value={replaceText}
-            onChange={(e) => setReplaceText(e.target.value)}
-          />
-          <button className="ui-btn ui-btn-primary" onClick={handleReplaceAll}>
-            全部替换
-          </button>
-          <button className="icon-btn" onClick={() => setFindOpen(false)}>
-            <X size={14} />
-          </button>
-        </div>
-      )}
-
       {slashOpen && editor && (
         <div className="slash-menu">
           <strong style={{ fontSize: 12, color: "#64748b" }}>/ 快捷插入：</strong>
@@ -2670,7 +2841,6 @@ export default function App() {
       )}
 
       <main className="main-area">
-        <>
             {sidebarOpen && (
               <aside className="sidebar">
                 <div className="sidebar-section">
@@ -2771,24 +2941,132 @@ export default function App() {
               </aside>
             )}
 
+            <div className="canvas-column">
+              <div className="context-bars-layer">
+                {editor && inImage && activeImgAttrs && (
+                  <div className="image-context-bar">
+                    <strong>图片：</strong>
+                    {[25, 50, 75, 100].map((wp) => (
+                      <button
+                        key={wp}
+                        className={`table-ctx-btn ${
+                          Number(activeImgAttrs.widthPercent) === wp ? "active" : ""
+                        }`}
+                        onClick={() =>
+                          editor.chain().focus().updateAttributes("image", { widthPercent: wp }).run()
+                        }
+                      >
+                        {wp}%
+                      </button>
+                    ))}
+                    <span className="ctx-sep" />
+                    {(
+                      [
+                        ["left", "左"],
+                        ["center", "中"],
+                        ["right", "右"],
+                      ] as const
+                    ).map(([al, lbl]) => (
+                      <button
+                        key={al}
+                        className={`table-ctx-btn ${
+                          (activeImgAttrs.align || "center") === al ? "active" : ""
+                        }`}
+                        onClick={() =>
+                          editor.chain().focus().updateAttributes("image", { align: al }).run()
+                        }
+                      >
+                        {lbl}
+                      </button>
+                    ))}
+                    <span className="ctx-sep" />
+                    <input
+                      className="img-caption-input"
+                      placeholder="输入图片标注/图注..."
+                      value={String(activeImgAttrs.title || "")}
+                      onChange={(e) =>
+                        editor.chain().updateAttributes("image", { title: e.target.value }).run()
+                      }
+                    />
+                    <button
+                      className="table-ctx-btn"
+                      title="与右侧新选图片并排显示"
+                      onClick={handleMakeSelectedImageSideBySide}
+                    >
+                      <Columns2 size={12} /> 并排右图
+                    </button>
+                  </div>
+                )}
+
+                {/* 表格上下文工具条 */}
+                {editor && inTable && (
+                  <div className="table-context-bar">
+                    <strong>{inGridLayout ? "并排分栏：" : "表格操作："}</strong>
+                    <button className="table-ctx-btn" onClick={() => editor.chain().focus().addRowBefore().run()}>
+                      上方插行
+                    </button>
+                    <button className="table-ctx-btn" onClick={() => editor.chain().focus().addRowAfter().run()}>
+                      下方插行
+                    </button>
+                    <button className="table-ctx-btn" onClick={() => editor.chain().focus().addColumnBefore().run()}>
+                      左侧插列
+                    </button>
+                    <button className="table-ctx-btn" onClick={() => editor.chain().focus().addColumnAfter().run()}>
+                      右侧插列
+                    </button>
+                    <button className="table-ctx-btn" disabled={!editor.can().mergeCells()} onClick={() => editor.chain().focus().mergeCells().run()}>
+                      合并单元格
+                    </button>
+                    <button className="table-ctx-btn" disabled={!editor.can().splitCell()} onClick={() => editor.chain().focus().splitCell().run()}>
+                      拆分单元格
+                    </button>
+                    {!inGridLayout && (
+                      <button
+                        className="table-ctx-btn"
+                        title="清空手动拖拽的列宽"
+                        onClick={handleResetTableWidths}
+                      >
+                        重置等宽
+                      </button>
+                    )}
+                    <button className="table-ctx-btn danger" onClick={() => editor.chain().focus().deleteRow().run()}>
+                      删除行
+                    </button>
+                    <button className="table-ctx-btn danger" onClick={() => editor.chain().focus().deleteColumn().run()}>
+                      删除列
+                    </button>
+                    <button className="table-ctx-btn danger" onClick={() => editor.chain().focus().deleteTable().run()}>
+                      {inGridLayout ? "删除分栏" : "删除表格"}
+                    </button>
+                  </div>
+                )}
+
+                {findOpen && (
+                  <div className="find-bar">
+                    <input
+                      className="find-input"
+                      placeholder="查找内容..."
+                      value={findText}
+                      onChange={(e) => setFindText(e.target.value)}
+                    />
+                    <input
+                      className="find-input"
+                      placeholder="替换为..."
+                      value={replaceText}
+                      onChange={(e) => setReplaceText(e.target.value)}
+                    />
+                    <button className="ui-btn ui-btn-primary" onClick={handleReplaceAll}>
+                      全部替换
+                    </button>
+                    <button className="icon-btn" onClick={() => setFindOpen(false)}>
+                      <X size={14} />
+                    </button>
+                  </div>
+                )}
+              </div>
+
             <section className="canvas-scroll">
-              <div
-                ref={paperRef}
-                className={`a4-paper ${firstLineIndent ? "first-indent" : ""} ${
-                  headingAutoNumber ? "auto-number" : ""
-                }`}
-                style={{
-                  transform: `scale(${zoomPercent / 100})`,
-                  padding:
-                    pageMargins === "narrow"
-                      ? "34px 40px 42px 40px"
-                      : pageMargins === "wide"
-                        ? "62px 86px 68px 86px"
-                        : "52px 68px 60px 68px",
-                  lineHeight,
-                }}
-              >
-                {blockAnchors.length > 0 && (
+              <div className="paper-stage" ref={paperStageRef}>
                   <div className="block-id-gutter" aria-label="Block 编号列表">
                     {blockAnchors.map((item) => {
                       const isLocked = lockedBlocks.includes(item.id);
@@ -2801,7 +3079,7 @@ export default function App() {
                           <button
                             type="button"
                             className="block-id-copy-area"
-                            title={`点击复制 Block 编号 (${item.id} · ${item.type})`}
+                            title={`点击复制 Block 编号 (${item.id} / ${item.type})`}
                             onClick={() => handleCopyBlockId(item.id)}
                           >
                             <span className="block-id-text">{item.id}</span>
@@ -2852,7 +3130,22 @@ export default function App() {
                       );
                     })}
                   </div>
-                )}
+                <div
+                  ref={paperRef}
+                  className={`a4-paper ${firstLineIndent ? "first-indent" : ""} ${
+                    headingAutoNumber ? "auto-number" : ""
+                  }`}
+                  style={{
+                    zoom: zoomPercent / 100,
+                    padding:
+                      pageMargins === "narrow"
+                        ? "34px 40px 42px 40px"
+                        : pageMargins === "wide"
+                          ? "62px 86px 68px 86px"
+                          : "52px 68px 60px 68px",
+                    lineHeight,
+                  }}
+                >
                 {coverDataUri && (
                   <div className="paper-cover-wrap">
                     <img src={coverDataUri} alt="文档封面" className="paper-cover-img" />
@@ -2872,7 +3165,7 @@ export default function App() {
                   onChange={(e) => updateMeta({ subtitle: e.target.value || null })}
                 />
 
-                <div className="tiptap-wrap">
+                <div className="tiptap-wrap" onClick={activateAnnotationMark}>
                   <EditorContent editor={editor} />
                 </div>
 
@@ -2891,16 +3184,89 @@ export default function App() {
                 )}
                 {pageFooter && <div className="paper-footer-preview">{pageFooter}</div>}
               </div>
-            </section>
-
-            {historyOpen && (
-              <aside className="history-drawer">
-                <div className="history-header">
-                  <span>版本控制</span>
-                  <button className="icon-btn" onClick={() => setHistoryOpen(false)}>
-                    <X size={14} />
-                  </button>
+              <aside ref={annotationsRailRef} className="annotations-margin-rail annotations-pane" aria-label="批注">
+                <div className="annotations-toolbar">
+                  <div className="annotations-heading">
+                    <strong>批注</strong>
+                    {openAnnotationCount > 0 && <button className="annotation-copy-btn" onClick={copyAnnotations}><Copy size={13} />复制批注</button>}
+                  </div>
+                  <div className="annotation-filters" aria-label="批注状态">
+                    <button className={annotationFilter === "open" ? "active" : ""} aria-pressed={annotationFilter === "open"} onClick={() => setAnnotationFilter("open")}>待处理{openAnnotationCount > 0 && <span> {openAnnotationCount}</span>}</button>
+                    <button className={annotationFilter === "resolved" ? "active" : ""} aria-pressed={annotationFilter === "resolved"} onClick={() => setAnnotationFilter("resolved")}>已解决{resolvedAnnotationCount > 0 && <span> {resolvedAnnotationCount}</span>}</button>
+                  </div>
                 </div>
+                <div ref={annotationLayerRef} className={`annotations-cards-layer ${annotationLayout ? "anchored" : ""}`}
+                  style={annotationLayout ? { minHeight: annotationLayout.minHeight } : undefined}>
+                  {annotations.filter((annotation) => annotation.status === annotationFilter).length === 0 ? (
+                    <div className="annotations-empty">选中正文即可添加批注</div>
+                  ) : annotations.filter((annotation) => annotation.status === annotationFilter).map((annotation) => (
+                    <article key={annotation.id} ref={(element) => {
+                      if (element) annotationCardRefs.current.set(annotation.id, element);
+                      else annotationCardRefs.current.delete(annotation.id);
+                    }}
+                      className={`annotation-card ${activeAnnotationId === annotation.id ? "active" : ""}`}
+                      style={annotationLayout && annotationLayout.positions[annotation.id] !== undefined ? { top: annotationLayout.positions[annotation.id] } : undefined}
+                      tabIndex={0}
+                      onClick={(event) => {
+                        if (!(event.target instanceof Element) || !event.target.closest("button")) locateAnnotation(annotation);
+                      }}
+                      onKeyDown={(event) => {
+                        if (event.target === event.currentTarget && (event.key === "Enter" || event.key === " ")) {
+                          event.preventDefault();
+                          locateAnnotation(annotation);
+                        }
+                      }}>
+                      <blockquote className="annotation-quote">{annotation.quote}</blockquote>
+                      <div className="annotation-comment">{annotation.comment}</div>
+                      {annotation.status === "resolved" && annotation.resolution && <div className="annotation-resolution">{annotation.resolution}</div>}
+                      <div className="annotation-actions">
+                        <button onClick={() => locateAnnotation(annotation)}>定位</button>
+                        <button onClick={() => changeAnnotations((items) => items.map((item) => item.id === annotation.id ? {
+                          ...item, status: item.status === "open" ? "resolved" : "open", updated_at_ms: Date.now(),
+                        } : item))}>{annotation.status === "open" ? "已解决" : "重开"}</button>
+                        <button className="danger" onClick={() => {
+                          changeAnnotations((items) => items.filter((item) => item.id !== annotation.id));
+                          if (activeAnnotationId === annotation.id) setActiveAnnotationId(null);
+                        }}>删除</button>
+                      </div>
+                    </article>
+                  ))}
+                </div>
+              </aside>
+              </div>
+            </section>
+            </div>
+
+        {rightPanel && (
+          <>
+            <div
+              className={`preview-resizer ${resizingPreview ? "dragging" : ""}`}
+              role="separator"
+              aria-orientation="vertical"
+              aria-label={rightPanel === "preview" ? "调整预览窗格宽度" : "调整右侧面板宽度"}
+              onMouseDown={handleStartPreviewResize}
+            />
+            <aside className={`right-dock ${rightPanel === "preview" ? "preview-pane" : ""}`} style={{ width: previewWidth }}>
+              <div className="right-dock-header">
+                <div className="right-dock-tabs" role="tablist" aria-label="右侧面板">
+                  {([ ["preview", "预览"], ["history", "版本"] ] as const).map(([panel, label]) => (
+                    <button
+                      key={panel}
+                      role="tab"
+                      aria-selected={rightPanel === panel}
+                      className={`right-dock-tab ${rightPanel === panel ? "active" : ""}`}
+                      onClick={() => { setRightPanel(panel); if (panel === "history") refreshHistory(); }}
+                    >{label}</button>
+                  ))}
+                </div>
+                <button className="icon-btn" aria-label="关闭右侧面板" onClick={() => setRightPanel(null)}><X size={14} /></button>
+              </div>
+              {rightPanel === "preview" && (
+                <iframe className="preview-pane-iframe" title="export-preview" srcDoc={previewHtml}
+                  style={resizingPreview ? { pointerEvents: "none" } : undefined} />
+              )}
+              {rightPanel === "history" && (
+              <div className="history-drawer">
                 <div className="history-tabs">
                   <button
                     className={`history-tab-btn ${historyTab === "local" ? "active" : ""}`}
@@ -2932,7 +3298,7 @@ export default function App() {
                         <div className="history-meta">
                           <span className="history-rev-tag">rev {snap.rev}</span>
                           <span>
-                            {snap.source} · {timeStr}
+                            {snap.source} / {timeStr}
                           </span>
                         </div>
                         <div style={{ fontSize: 12, fontWeight: 600, color: "#1e293b" }}>
@@ -3004,7 +3370,7 @@ export default function App() {
                   <div style={{ padding: 12, display: "flex", flexDirection: "column", gap: 8 }}>
                     {!larkUrl ? (
                       <div style={{ fontSize: 12, color: "#64748b" }}>
-                        当前文档尚未绑定飞书云文档。点击右上角「发飞书」或从飞书导入后，即可查看云端历史版本并回滚。
+                        当前文档尚未绑定飞书云文档。点击右上角「创建副本」或从飞书导入后，即可查看云端历史版本并回滚。
                       </div>
                     ) : larkHistoryBusy ? (
                       <div style={{ fontSize: 12, color: "#64748b" }}>正在拉取飞书云端历史...</div>
@@ -3047,63 +3413,116 @@ export default function App() {
                     )}
                   </div>
                 )}
-              </aside>
-            )}
-          </>
-
-        {previewOpen && (
-          <>
-            <div
-              className={`preview-resizer ${resizingPreview ? "dragging" : ""}`}
-              role="separator"
-              aria-orientation="vertical"
-              aria-label="调整预览窗格宽度"
-              onMouseDown={handleStartPreviewResize}
-            />
-            <aside className="preview-pane" style={{ width: previewWidth }}>
-              <div className="preview-pane-header">
-                <span className="preview-pane-title">预览窗格</span>
-                <button
-                  className="icon-btn"
-                  title="关闭预览窗格 (Alt+P)"
-                  onClick={() => setPreviewOpen(false)}
-                >
-                  <X size={14} />
-                </button>
               </div>
-              <iframe
-                className="preview-pane-iframe"
-                title="export-preview"
-                srcDoc={previewHtml}
-                style={resizingPreview ? { pointerEvents: "none" } : undefined}
-              />
+              )}
             </aside>
           </>
         )}
       </main>
 
-      <footer className="statusbar">
-        <span>
-          字数：{docStats.chars}
-          {selectionChars > 0 ? `（已选 ${selectionChars} 字）` : ""} | 预计阅读：{docStats.minutes}{" "}
-          分钟 | 结构块：{docStats.blocks} | 标签：{tabs.length} 个 |{" "}
-          {agentApi ? `Agent: ${agentApi.url}` : ""}
-          {agentApi && <button className="ui-btn" onClick={() => {
+      {annotationSelection && !annotationDraft && (
+        <button className="annotation-bubble" style={{ top: annotationSelection.top, left: annotationSelection.left }}
+          onMouseDown={(event) => event.preventDefault()}
+          onClick={() => { setAnnotationDraft(annotationSelection); setAnnotationComment(""); }}>
+          批注
+        </button>
+      )}
+      {annotationDraft && (
+        <div className="annotation-popover" role="dialog" aria-label="添加批注" style={{
+          top: Math.max(8, Math.min(window.innerHeight - 220, annotationDraft.top + 34)),
+          left: Math.max(8, Math.min(window.innerWidth - 300, annotationDraft.left)),
+        }}>
+          <blockquote className="annotation-quote">{annotationDraft.quote}</blockquote>
+          <textarea autoFocus placeholder="写给 Agent 的修改意见" value={annotationComment}
+            onChange={(event) => setAnnotationComment(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+                event.preventDefault();
+                createAnnotation();
+              } else if (event.key === "Escape") {
+                event.stopPropagation();
+                setAnnotationDraft(null);
+                setAnnotationSelection(null);
+              }
+            }} />
+          <div className="annotation-popover-actions">
+            <button className="ui-btn" onClick={() => { setAnnotationDraft(null); setAnnotationSelection(null); }}>取消</button>
+            <button className="ui-btn ui-btn-primary" disabled={!annotationComment.trim()} onClick={createAnnotation}>添加</button>
+          </div>
+        </div>
+      )}
+
+      {pendingPairings.length > 0 && (
+        <section className="agent-pair-card" role="dialog" aria-label="Agent 连接请求" aria-live="polite">
+          <div className="agent-card-heading">Agent 连接请求</div>
+          <div className="agent-pair-name">{pendingPairings[0].client_name}</div>
+          <div className="agent-pair-actions">
+            <button type="button" disabled={pairingBusy} onClick={() => void decideAgentPairing(pendingPairings[0].pair_id, "deny")}>拒绝</button>
+            <button type="button" disabled={pairingBusy} onClick={() => void decideAgentPairing(pendingPairings[0].pair_id, "allow_once")}>仅本次允许</button>
+            <button type="button" className="agent-primary" disabled={pairingBusy} onClick={() => void decideAgentPairing(pendingPairings[0].pair_id, "trust")}>信任并记住</button>
+          </div>
+        </section>
+      )}
+
+      {agentManagerOpen && agentApi && (
+        <section className="agent-manager" role="dialog" aria-label="Agent 连接管理">
+          <div className="agent-manager-heading">
+            <strong>Agent 连接</strong>
+            <button type="button" className="icon-btn" aria-label="关闭 Agent 管理" onClick={() => setAgentManagerOpen(false)}><X size={14} /></button>
+          </div>
+          <button type="button" className="agent-copy" onClick={() => {
             const config = JSON.stringify({ url: agentApi.mcp_url, headers: { Authorization: `Bearer ${agentApi.token}` } }, null, 2);
             copyTextToClipboard(config)
-              .then(() => setToast({ msg: "已复制 MCP 地址和认证配置" }))
+              .then(() => setToast({ msg: "已复制 Agent 配置" }))
               .catch((err) => setToast({ msg: `复制失败: ${String(err)}`, isError: true }));
-          }}>复制 Agent 连接配置</button>}
-        </span>
+          }}>复制 Agent 连接配置</button>
+          <div className="agent-list-heading">已授权 Agent</div>
+          {trustedAgents.length === 0 ? <div className="agent-empty">暂无已授权 Agent</div> : (
+            <ul className="agent-list">
+              {trustedAgents.map((agent) => (
+                <li key={agent.id}>
+                  <div className="agent-list-name"><strong>{agent.client_name}</strong><span>{agent.remembered ? "已信任" : "本次"}</span></div>
+                  <button type="button" disabled={revokingAgentId !== null} aria-label={`撤销 ${agent.client_name}`} onClick={() => void revokeAgent(agent.id)}>撤销</button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+      )}
+
+      <footer className="statusbar">
+        <div className="statusbar-group">
+          <span>字数 {docStats.chars}</span>
+          {selectionChars > 0 && <span>已选 {selectionChars}</span>}
+          {agentApi && <button className="statusbar-toggle-btn" onClick={() => {
+            const config = JSON.stringify({ url: agentApi.mcp_url, headers: { Authorization: `Bearer ${agentApi.token}` } }, null, 2);
+            copyTextToClipboard(config)
+              .then(() => setToast({ msg: "已复制 Agent 配置" }))
+              .catch((err) => setToast({ msg: `复制失败: ${String(err)}`, isError: true }));
+          }}>Agent 配置</button>}
+          {agentApi && <button type="button" className={`statusbar-toggle-btn ${agentManagerOpen ? "active" : ""}`} onClick={() => {
+            setAgentManagerOpen((open) => !open);
+            void refreshAgentState().catch(() => {});
+          }}>管理 Agent</button>}
+        </div>
+        <div className="statusbar-group">
+        <button type="button" aria-label="批注" className="statusbar-toggle-btn"
+          onClick={() => {
+            if (openAnnotationCount > 0) setAnnotationFilter("open");
+            annotationsRailRef.current?.scrollIntoView?.({ behavior: "smooth", block: "nearest", inline: "nearest" });
+          }}>
+          <span>批注</span>{openAnnotationCount > 0 && <span className="annotation-count">{openAnnotationCount}</span>}
+        </button>
         <button
           type="button"
           className={`statusbar-toggle-btn ${previewOpen ? "active" : ""}`}
           title="显示或隐藏右侧预览窗格 (Alt+P)"
-          onClick={() => setPreviewOpen((v) => !v)}
+          onClick={() => setRightPanel((panel) => panel === "preview" ? null : "preview")}
         >
           <Eye size={13} />
           <span>预览窗格</span>
         </button>
+        </div>
       </footer>
 
       {larkImportOpen && (
@@ -3257,7 +3676,7 @@ export default function App() {
                 </button>
               </div>
             </div>
-            <div className="block-menu-subtitle">转换为（对齐 lark-cli 块类型）</div>
+            <div className="block-menu-subtitle">转换格式</div>
             <div className="block-menu-grid">
               {[
                 ["paragraph", "正文段落"],

@@ -38,7 +38,7 @@ fn canonicalize_blocks(blocks: &mut [Block], seen: &mut HashSet<String>) {
     }
 }
 
-/// 规范化文档：自动补全缺失的 `schema_version`、`doc_id`、`rev` 与唯一 `block.id`。
+/// 规范化文档：自动补全缺失的元信息和唯一的块与批注 ID。
 pub fn canonicalize_document(doc: &mut Document) {
     if doc.schema_version.trim().is_empty() {
         doc.schema_version = CURRENT_SCHEMA_VERSION.to_string();
@@ -51,6 +51,26 @@ pub fn canonicalize_document(doc: &mut Document) {
     }
     let mut seen = HashSet::new();
     canonicalize_blocks(&mut doc.blocks, &mut seen);
+
+    // Reserve explicit IDs, including those appearing later, before generating IDs.
+    let reserved: HashSet<String> = doc.annotations.iter()
+        .filter(|ann| !ann.id.trim().is_empty())
+        .map(|ann| ann.id.clone())
+        .collect();
+    let mut seen = HashSet::new();
+    for ann in &mut doc.annotations {
+        if ann.id.trim().is_empty() || seen.contains(&ann.id) {
+            loop {
+                let raw = Uuid::new_v4().simple().to_string();
+                let candidate = format!("ann_{}", &raw[..12]);
+                if !reserved.contains(&candidate) && !seen.contains(&candidate) {
+                    ann.id = candidate;
+                    break;
+                }
+            }
+        }
+        seen.insert(ann.id.clone());
+    }
 }
 
 fn is_dangerous_uri(href: &str) -> bool {
@@ -226,6 +246,23 @@ pub fn validate_document(doc: &Document) -> Result<(), Vec<ValidationIssue>> {
 
     let mut seen_ids = HashSet::new();
     validate_blocks(&doc.blocks, "blocks", &mut seen_ids, &mut issues);
+
+    let mut annotation_ids = HashSet::new();
+    for (idx, ann) in doc.annotations.iter().enumerate() {
+        let path = format!("annotations[{idx}]");
+        if ann.id.trim().is_empty() {
+            issues.push(ValidationIssue::new(format!("{path}.id"), "批注 id 不能为空"));
+        } else if !annotation_ids.insert(&ann.id) {
+            issues.push(ValidationIssue::new(format!("{path}.id"), format!("检测到重复的批注 id: '{}'", ann.id)));
+        }
+        if ann.block_id.trim().is_empty() {
+            issues.push(ValidationIssue::new(format!("{path}.block_id"), "批注 block_id 不能为空"));
+        }
+        if ann.comment.trim().is_empty() {
+            issues.push(ValidationIssue::new(format!("{path}.comment"), "批注内容不能为空"));
+        }
+        // A deleted block can leave an annotation behind; it remains editable.
+    }
 
     if issues.is_empty() {
         Ok(())

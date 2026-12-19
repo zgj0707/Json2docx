@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[[bin]]
+name = "json2docx-mcp"
+path = "src/bin/json2docx-mcp.rs"
+
 [dependencies]
 doc-core = { path = "../doc-core" }
 doc-html = { path = "../doc-html" }
@@ -17,3 +21,4 @@ uuid.workspace = true
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
+zip.workspace = true
