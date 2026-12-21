@@ -1,44 +1,65 @@
 {
   "schema_version": "1.0",
-  "doc_id": "demo-report-2026-w51",
-  "rev": 37,
+  "doc_id": "be0cdf7a-8e2d-47df-bc55-45467b50be09",
+  "rev": 1,
   "meta": {
-    "title": "AI 本地文档工作台 · 技术评审与周报示例",
-    "subtitle": "阶段一核心引擎实战导入测试（JSON → HTML / DOCX / JSON）",
+    "title": "J2Doc 使用说明",
+    "subtitle": "Json2Docx 本地文档工作台 · Agent 协同接口与功能指南",
     "authors": [
-      "林鸢",
-      "工程验收组"
+      "Json2Docx"
     ],
-    "date": "2026-12-18",
-    "summary": "本文件作为独立外部 JSON 测试用例，用于验证桌面快捷方式一键导入、自动校验、规范化及三端实时导出预览。",
-    "custom": {
-      "lark_doc_token": "XzDAdcinxoM8OAxSTJccRcLQnih",
-      "lark_doc_url": "https://ocn860ugrb9t.feishu.cn/docx/XzDAdcinxoM8OAxSTJccRcLQnih"
-    }
+    "date": "2026-12-21",
+    "summary": "面向人类与 AI Agent 的 J2Doc 使用说明：连接与授权、MCP/REST 工具速查、文档模型、增量 Patch、批注实时协同、模板、历史、导出与飞书集成。"
   },
   "blocks": [
     {
-      "id": "rep_h1_1",
+      "id": "blk_512fe3a85853",
+      "type": "toc",
+      "title": "目录",
+      "max_depth": 2
+    },
+    {
+      "id": "blk_24e8fd9b89a1",
       "type": "heading",
       "level": 1,
       "inlines": [
         {
           "type": "text",
-          "text": "一、本周核心进展"
+          "text": "一、J2Doc 是什么"
         }
       ]
     },
     {
-      "id": "rep_tasks",
+      "id": "blk_2d9c1f71ba6d",
+      "type": "paragraph",
+      "align": "left",
+      "role": "lead",
+      "inlines": [
+        {
+          "type": "text",
+          "text": "J2Doc（Json2Docx）是一款以统一结构化 JSON 文档模型为核心的本地桌面文档工作台：同一份 JSON 作为唯一数据源，同时驱动所见即所得编辑、右侧实时 HTML 预览、HTML5 / DOCX 导出、本地版本历史与飞书云文档同步，并通过本地 MCP / REST 接口开放给 AI Agent 协同编辑。"
+        }
+      ]
+    },
+    {
+      "id": "blk_7c2ff53f4df6",
       "type": "list",
-      "kind": "task",
+      "kind": "unordered",
       "items": [
         {
-          "checked": true,
           "inlines": [
             {
               "type": "text",
-              "text": "完成 "
+              "text": "唯一数据源：",
+              "marks": [
+                {
+                  "type": "bold"
+                }
+              ]
+            },
+            {
+              "type": "text",
+              "text": "文档结构由 "
             },
             {
               "type": "text",
@@ -51,63 +72,698 @@
             },
             {
               "type": "text",
-              "text": " 协议定义与 JSON Schema 自动生成"
+              "text": " 统一模型定义，人工编辑、多端导出与 Agent 修改都落在同一份 JSON 上。"
             }
           ]
         },
         {
-          "checked": true,
           "inlines": [
             {
               "type": "text",
-              "text": "跑通中文东亚字体分离与图片比例自适应缩放"
-            }
-          ]
-        },
-        {
-          "checked": false,
-          "inlines": [
-            {
-              "type": "text",
-              "text": "下一阶段：外部自定义模板包导入（"
-            },
-            {
-              "type": "text",
-              "text": "doc-template",
+              "text": "多端渲染：",
               "marks": [
                 {
-                  "type": "highlight"
+                  "type": "bold"
                 }
               ]
             },
             {
               "type": "text",
-              "text": "）"
+              "text": "doc-html",
+              "marks": [
+                {
+                  "type": "code"
+                }
+              ]
+            },
+            {
+              "type": "text",
+              "text": " 输出自包含 HTML5；"
+            },
+            {
+              "type": "text",
+              "text": "doc-docx",
+              "marks": [
+                {
+                  "type": "code"
+                }
+              ]
+            },
+            {
+              "type": "text",
+              "text": " 基于 docx-rs 导出原生 .docx；"
+            },
+            {
+              "type": "text",
+              "text": "doc-plugin",
+              "marks": [
+                {
+                  "type": "code"
+                }
+              ]
+            },
+            {
+              "type": "text",
+              "text": " 负责飞书云文档导入与同步。"
+            }
+          ]
+        },
+        {
+          "inlines": [
+            {
+              "type": "text",
+              "text": "本地协同：",
+              "marks": [
+                {
+                  "type": "bold"
+                }
+              ]
+            },
+            {
+              "type": "text",
+              "text": "doc-api",
+              "marks": [
+                {
+                  "type": "code"
+                }
+              ]
+            },
+            {
+              "type": "text",
+              "text": " 仅监听本机地址，提供 MCP 与 REST 双通道，支持乐观锁 Patch、批注监听、模板、历史与标签页控制。"
             }
           ]
         }
       ]
     },
     {
-      "id": "rep_callout",
-      "type": "callout",
-      "variant": "tip",
-      "title": "快捷预览提示",
-      "blocks": []
+      "id": "blk_7tuk2d2w",
+      "type": "code_block",
+      "language": "mermaid",
+      "code": "mindmap\n  root((J2Doc 使用说明))\n    一、J2Doc 是什么\n      唯一数据源 doc-core\n      多端渲染 HTML / DOCX\n      本地协同 MCP / REST\n    二、连接与授权\n      快速连接 Bearer 令牌\n      配对授权\n      信任并记住\n      stdio 桥接\n      安全约束\n    三、MCP 与 REST\n      同源工具清单\n      GET /api/tools\n      POST /api/tools/工具名\n    四、工具速查\n      文档读写 9 个\n      模板历史质检 7 个\n      批注协作 4 个\n      导出与标签 6 个\n      飞书集成 28 个\n    五、文档模型\n      顶层字段\n      12 种块类型\n      行内 marks\n    六、增量修改\n      base_rev 乐观锁\n      9 种 op\n      事务回滚\n    七、批注实时协同\n      长等待监听\n      推荐闭环\n      SSE 事件流\n    八、模板与本地历史\n      4 个内置模板\n      本地快照\n    九、导出与飞书\n      HTML / DOCX / JSON\n      质检插件\n      sync_to_lark\n    十、注意事项\n      临时格式限制\n      保存与标签约束\n      令牌轮换"
     },
     {
-      "id": "rep_h1_2",
+      "id": "blk_1667d77732ad",
+      "type": "callout",
+      "variant": "tip",
+      "title": "首次连接",
+      "blocks": [
+        {
+          "id": "blk_a81e78739177",
+          "type": "paragraph",
+          "align": "left",
+          "role": "normal",
+          "inlines": [
+            {
+              "type": "text",
+              "text": "在桌面窗口底部点「复制 Agent 连接配置」，把得到的 URL 和 Authorization 请求头填到 MCP 客户端里。令牌每次启动桌面程序都会重新生成，重启后要重新复制；如果不想每次重新配置，可以走配对授权并选择「信任并记住」。"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "blk_ebaf78dfc6ee",
       "type": "heading",
       "level": 1,
       "inlines": [
         {
           "type": "text",
-          "text": "二、模块指标与代码片段"
+          "text": "二、连接与授权"
         }
       ]
     },
     {
-      "id": "rep_table",
+      "id": "blk_d0b74b8fab66",
+      "type": "heading",
+      "level": 2,
+      "inlines": [
+        {
+          "type": "text",
+          "text": "2.1 快速连接（Bearer 令牌）"
+        }
+      ]
+    },
+    {
+      "id": "blk_0d601eef78a3",
+      "type": "paragraph",
+      "align": "left",
+      "role": "normal",
+      "inlines": [
+        {
+          "type": "text",
+          "text": "桌面程序启动后，底部「复制 Agent 连接配置」给出服务地址与当次令牌：MCP 地址为 "
+        },
+        {
+          "type": "text",
+          "text": "http://127.0.0.1:17890/mcp",
+          "marks": [
+            {
+              "type": "code"
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "text": "，请求头为 "
+        },
+        {
+          "type": "text",
+          "text": "Authorization: Bearer <令牌>",
+          "marks": [
+            {
+              "type": "code"
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "text": "。REST 接口使用同一个 Bearer 请求头。"
+        }
+      ]
+    },
+    {
+      "id": "blk_159339fa4dcc",
+      "type": "code_block",
+      "language": "json",
+      "code": "{\n  \"mcpServers\": {\n    \"json2docx\": {\n      \"url\": \"http://127.0.0.1:17890/mcp\",\n      \"headers\": {\n        \"Authorization\": \"Bearer <令牌>\"\n      }\n    }\n  }\n}"
+    },
+    {
+      "id": "blk_3c2dbf486504",
+      "type": "heading",
+      "level": 2,
+      "inlines": [
+        {
+          "type": "text",
+          "text": "2.2 配对授权"
+        }
+      ]
+    },
+    {
+      "id": "blk_793aead6083c",
+      "type": "paragraph",
+      "align": "left",
+      "role": "normal",
+      "inlines": [
+        {
+          "type": "text",
+          "text": "令牌由桌面端管理时，客户端可以走配对流程建立独立授权："
+        }
+      ]
+    },
+    {
+      "id": "blk_4b21e3eb17aa",
+      "type": "list",
+      "kind": "ordered",
+      "items": [
+        {
+          "inlines": [
+            {
+              "type": "text",
+              "text": "客户端向 "
+            },
+            {
+              "type": "text",
+              "text": "POST /api/pair",
+              "marks": [
+                {
+                  "type": "code"
+                }
+              ]
+            },
+            {
+              "type": "text",
+              "text": " 发送 "
+            },
+            {
+              "type": "text",
+              "text": "{\"client_name\":\"我的 Agent\"}",
+              "marks": [
+                {
+                  "type": "code"
+                }
+              ]
+            },
+            {
+              "type": "text",
+              "text": "，拿到 "
+            },
+            {
+              "type": "text",
+              "text": "pair_id",
+              "marks": [
+                {
+                  "type": "code"
+                }
+              ]
+            },
+            {
+              "type": "text",
+              "text": " 与 "
+            },
+            {
+              "type": "text",
+              "text": "poll_secret",
+              "marks": [
+                {
+                  "type": "code"
+                }
+              ]
+            },
+            {
+              "type": "text",
+              "text": "。"
+            }
+          ]
+        },
+        {
+          "inlines": [
+            {
+              "type": "text",
+              "text": "轮询 "
+            },
+            {
+              "type": "text",
+              "text": "POST /api/pair/{pair_id}/poll",
+              "marks": [
+                {
+                  "type": "code"
+                }
+              ]
+            },
+            {
+              "type": "text",
+              "text": "，桌面右上角弹出配对请求，可选「拒绝」「仅本次允许」「信任并记住」。"
+            }
+          ]
+        },
+        {
+          "inlines": [
+            {
+              "type": "text",
+              "text": "请求 120 秒后过期；批准后的令牌只在首次成功轮询时返回一次，之后使用同样的 Bearer 请求头访问接口。"
+            }
+          ]
+        },
+        {
+          "inlines": [
+            {
+              "type": "text",
+              "text": "「仅本次允许」随桌面程序退出而失效；「信任并记住」在重启后仍有效。"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "blk_a591491a8603",
+      "type": "paragraph",
+      "align": "left",
+      "role": "normal",
+      "inlines": [
+        {
+          "type": "text",
+          "text": "底部「管理 Agent」列出已信任及本次授权的 Agent，可逐个撤销。可信令牌保存在用户数据目录的 "
+        },
+        {
+          "type": "text",
+          "text": "trusted-agents.json",
+          "marks": [
+            {
+              "type": "code"
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "text": "，服务地址写入同目录 "
+        },
+        {
+          "type": "text",
+          "text": "runtime.json",
+          "marks": [
+            {
+              "type": "code"
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "text": "（其中不包含令牌）。Windows 默认目录为 "
+        },
+        {
+          "type": "text",
+          "text": "%LOCALAPPDATA%\\Json2docx",
+          "marks": [
+            {
+              "type": "code"
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "text": "；其他系统使用 "
+        },
+        {
+          "type": "text",
+          "text": "$XDG_DATA_HOME/Json2docx",
+          "marks": [
+            {
+              "type": "code"
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "text": "，未设置时使用 "
+        },
+        {
+          "type": "text",
+          "text": "$HOME/.local/share/Json2docx",
+          "marks": [
+            {
+              "type": "code"
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "text": "。"
+        }
+      ]
+    },
+    {
+      "id": "blk_066304dabd8a",
+      "type": "heading",
+      "level": 2,
+      "inlines": [
+        {
+          "type": "text",
+          "text": "2.3 stdio 桥接"
+        }
+      ]
+    },
+    {
+      "id": "blk_f6cae35424a5",
+      "type": "paragraph",
+      "align": "left",
+      "role": "normal",
+      "inlines": [
+        {
+          "type": "text",
+          "text": "只支持 stdio 的 MCP 客户端，可把启动程序指向 "
+        },
+        {
+          "type": "text",
+          "text": "json2docx-mcp",
+          "marks": [
+            {
+              "type": "code"
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "text": " 可执行文件，并用环境变量 "
+        },
+        {
+          "type": "text",
+          "text": "JSON2DOCX_CLIENT_NAME",
+          "marks": [
+            {
+              "type": "code"
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "text": " 声明客户端名称。"
+        }
+      ]
+    },
+    {
+      "id": "blk_30744fcac15a",
+      "type": "code_block",
+      "language": "json",
+      "code": "{\n  \"mcpServers\": {\n    \"json2docx\": {\n      \"command\": \"C:\\\\path\\\\to\\\\json2docx-mcp.exe\",\n      \"args\": [],\n      \"env\": { \"JSON2DOCX_CLIENT_NAME\": \"我的 MCP 客户端\" }\n    }\n  }\n}"
+    },
+    {
+      "id": "blk_dbbe3dae1ee6",
+      "type": "paragraph",
+      "align": "left",
+      "role": "normal",
+      "inlines": [
+        {
+          "type": "text",
+          "text": "桥接程序从 "
+        },
+        {
+          "type": "text",
+          "text": "runtime.json",
+          "marks": [
+            {
+              "type": "code"
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "text": " 发现服务地址，找不到时使用 "
+        },
+        {
+          "type": "text",
+          "text": "http://127.0.0.1:17890",
+          "marks": [
+            {
+              "type": "code"
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "text": "；可用环境变量 "
+        },
+        {
+          "type": "text",
+          "text": "JSON2DOCX_MCP_URL",
+          "marks": [
+            {
+              "type": "code"
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "text": " 覆盖。JSON-RPC 消息写入标准输出，授权等待等诊断信息写入标准错误。 首次连接或授权被撤销会自动发起配对；选择「信任并记住」时，客户端令牌按名称保存在同目录的 "
+        },
+        {
+          "type": "text",
+          "text": "mcp-client-token.json",
+          "marks": [
+            {
+              "type": "code"
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "text": "。"
+        }
+      ]
+    },
+    {
+      "id": "blk_36665526fecb",
+      "type": "heading",
+      "level": 2,
+      "inlines": [
+        {
+          "type": "text",
+          "text": "2.4 安全约束"
+        }
+      ]
+    },
+    {
+      "id": "blk_a7940af9a1f0",
+      "type": "list",
+      "kind": "unordered",
+      "items": [
+        {
+          "inlines": [
+            {
+              "type": "text",
+              "text": "接口只监听本机地址，拒绝带有浏览器 Origin 的请求。"
+            }
+          ]
+        },
+        {
+          "inlines": [
+            {
+              "type": "text",
+              "text": "不要把令牌粘贴到公开位置；请保护 "
+            },
+            {
+              "type": "text",
+              "text": "trusted-agents.json",
+              "marks": [
+                {
+                  "type": "code"
+                }
+              ]
+            },
+            {
+              "type": "text",
+              "text": " 等本地令牌文件。"
+            }
+          ]
+        },
+        {
+          "inlines": [
+            {
+              "type": "text",
+              "text": "必须先启动桌面程序，再启动 MCP 客户端；桥接程序单次 HTTP 请求超时为 300 秒。"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "blk_1539b698e929",
+      "type": "heading",
+      "level": 1,
+      "inlines": [
+        {
+          "type": "text",
+          "text": "三、双通道：MCP 与 REST"
+        }
+      ]
+    },
+    {
+      "id": "blk_c46ad41a6a53",
+      "type": "paragraph",
+      "align": "left",
+      "role": "normal",
+      "inlines": [
+        {
+          "type": "text",
+          "text": "MCP 客户端使用 "
+        },
+        {
+          "type": "text",
+          "text": "tools/list",
+          "marks": [
+            {
+              "type": "code"
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "text": " 查询工具，目前共 54 个。REST 客户端可用 "
+        },
+        {
+          "type": "text",
+          "text": "GET /api/tools",
+          "marks": [
+            {
+              "type": "code"
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "text": " 获取同一份工具清单，再用 "
+        },
+        {
+          "type": "text",
+          "text": "POST /api/tools/{工具名}",
+          "marks": [
+            {
+              "type": "code"
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "text": " 提交 JSON 参数（请求体就是该工具的参数对象，与 MCP 的 arguments 一致）。已有的 "
+        },
+        {
+          "type": "text",
+          "text": "/api/doc",
+          "marks": [
+            {
+              "type": "code"
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "text": " 等 REST 路由仍然可用。"
+        }
+      ]
+    },
+    {
+      "id": "blk_a2c38f8bb79a",
+      "type": "code_block",
+      "language": "bash",
+      "code": "# 列出全部工具（MCP / REST 同一份清单）\ncurl -s -H \"Authorization: Bearer <令牌>\" \\\n  http://127.0.0.1:17890/api/tools\n\n# 以 REST 方式调用 patch_document\ncurl -s -X POST \\\n  -H \"Authorization: Bearer <令牌>\" \\\n  -H \"Content-Type: application/json\" \\\n  -d '{\"base_rev\":1,\"ops\":[{\"op\":\"update_meta\",\"summary\":\"更新说明\"}]}' \\\n  http://127.0.0.1:17890/api/tools/patch_document"
+    },
+    {
+      "id": "blk_cf5c5d946a05",
+      "type": "callout",
+      "variant": "info",
+      "title": "两种通道等价",
+      "blocks": [
+        {
+          "id": "blk_4955b1569b12",
+          "type": "paragraph",
+          "align": "left",
+          "role": "normal",
+          "inlines": [
+            {
+              "type": "text",
+              "text": "同一工具在 MCP 与 REST 下参数结构一致：MCP 调 "
+            },
+            {
+              "type": "text",
+              "text": "tools/call",
+              "marks": [
+                {
+                  "type": "code"
+                }
+              ]
+            },
+            {
+              "type": "text",
+              "text": " 的 arguments，对应 REST POST 的 JSON 请求体。"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "blk_a1b5d3e1b6ab",
+      "type": "heading",
+      "level": 1,
+      "inlines": [
+        {
+          "type": "text",
+          "text": "四、工具速查"
+        }
+      ]
+    },
+    {
+      "id": "blk_bf4a6da3d75e",
+      "type": "heading",
+      "level": 2,
+      "inlines": [
+        {
+          "type": "text",
+          "text": "4.1 文档读写与编辑"
+        }
+      ]
+    },
+    {
+      "id": "blk_7027377e2cc2",
       "type": "table",
       "headers": [
         {
@@ -116,7 +772,7 @@
               "inlines": [
                 {
                   "type": "text",
-                  "text": "模块"
+                  "text": "工具"
                 }
               ],
               "colspan": 1,
@@ -126,10 +782,20 @@
               "inlines": [
                 {
                   "type": "text",
-                  "text": "核心能力与验证结果"
+                  "text": "作用"
                 }
               ],
-              "colspan": 2,
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "关键参数"
+                }
+              ],
+              "colspan": 1,
               "rowspan": 1
             }
           ]
@@ -142,7 +808,7 @@
               "inlines": [
                 {
                   "type": "text",
-                  "text": "doc-html"
+                  "text": "get_document"
                 }
               ],
               "colspan": 1,
@@ -152,7 +818,7 @@
               "inlines": [
                 {
                   "type": "text",
-                  "text": "Standalone / Fragment 双模式"
+                  "text": "读取当前工作台文档的完整 JSON（含 rev 与文件路径）"
                 }
               ],
               "colspan": 1,
@@ -162,7 +828,7 @@
               "inlines": [
                 {
                   "type": "text",
-                  "text": "已通过"
+                  "text": "—"
                 }
               ],
               "colspan": 1,
@@ -176,7 +842,7 @@
               "inlines": [
                 {
                   "type": "text",
-                  "text": "doc-docx"
+                  "text": "get_outline"
                 }
               ],
               "colspan": 1,
@@ -186,7 +852,7 @@
               "inlines": [
                 {
                   "type": "text",
-                  "text": "OOXML 表格合并 + 图片 EMU 换算"
+                  "text": "获取块级大纲（block_id、类型、内容摘要），便于精准定位"
                 }
               ],
               "colspan": 1,
@@ -196,7 +862,245 @@
               "inlines": [
                 {
                   "type": "text",
-                  "text": "已通过"
+                  "text": "—"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            }
+          ]
+        },
+        {
+          "cells": [
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "patch_document"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "乐观锁局部原子修改，自动落盘并实时同步桌面端"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "ops[]、base_rev"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            }
+          ]
+        },
+        {
+          "cells": [
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "replace_document"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "整体替换当前文档内容并同步界面"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "doc、base_rev"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            }
+          ]
+        },
+        {
+          "cells": [
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "new_document"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "新建空白文档并在工作台打开新标签"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "title"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            }
+          ]
+        },
+        {
+          "cells": [
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "open_document"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "按本地路径打开 JSON 文档并切换标签"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "path"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            }
+          ]
+        },
+        {
+          "cells": [
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "save_document_as"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "将当前文档另存为指定 JSON 路径；已有文件默认不覆盖"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "path、base_rev"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            }
+          ]
+        },
+        {
+          "cells": [
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "preview_document"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "返回当前文档的 HTML 预览"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "—"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            }
+          ]
+        },
+        {
+          "cells": [
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "get_document_schema"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "获取统一文档模型的 JSON Schema"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "—"
                 }
               ],
               "colspan": 1,
@@ -207,140 +1111,3187 @@
       ]
     },
     {
-      "id": "rep_code",
-      "type": "code_block",
-      "language": "json",
-      "code": "{\n  \"op\": \"replace_block\",\n  \"block_id\": \"rep_p_lead\",\n  \"base_rev\": 1\n}"
-    },
-    {
-      "id": "rep_img",
-      "type": "divider"
-    },
-    {
-      "id": "blk_a79fb83a97bc",
-      "type": "image",
-      "src": "docs/examples/demo-chart.png",
-      "alt": "阶段性能统计图",
-      "caption": "图 1：三端编译性能示例图（自动内联与比例缩放）",
-      "width_percent": 75,
-      "align": "center"
-    },
-    {
-      "id": "rep_quote",
-      "type": "quote",
+      "id": "blk_9e8539113cc4",
+      "type": "heading",
+      "level": 2,
       "inlines": [
         {
           "type": "text",
-          "text": "唯一数据源驱动多端渲染，让结构修改与排版样式各司其职。"
-        },
+          "text": "4.2 模板、历史与质检"
+        }
+      ]
+    },
+    {
+      "id": "blk_b899fd37da6a",
+      "type": "table",
+      "headers": [
         {
-          "type": "line_break"
-        },
-        {
-          "type": "text",
-          "text": "— Json2docx 架构备忘",
-          "marks": [
+          "cells": [
             {
-              "type": "italic"
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "工具"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "作用"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "关键参数"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            }
+          ]
+        }
+      ],
+      "rows": [
+        {
+          "cells": [
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "list_templates"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "列出可用的文档结构模板"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "—"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            }
+          ]
+        },
+        {
+          "cells": [
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "create_from_template"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "从模板创建文档并打开新标签"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "模板 id 等"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            }
+          ]
+        },
+        {
+          "cells": [
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "list_history"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "列出当前工作台的本地历史快照"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "—"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            }
+          ]
+        },
+        {
+          "cells": [
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "get_history_diff"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "读取本地历史快照的差异"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "快照标识"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            }
+          ]
+        },
+        {
+          "cells": [
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "restore_history"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "恢复本地历史快照并同步界面"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "快照标识"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            }
+          ]
+        },
+        {
+          "cells": [
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "list_plugins"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "列出已挂载的文档插件"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "—"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            }
+          ]
+        },
+        {
+          "cells": [
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "run_plugins_lint"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "运行已挂载的质检插件，返回排版与结构诊断列表"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "—"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
             }
           ]
         }
       ]
     },
     {
-      "id": "blk_9e915a1d2422",
-      "type": "paragraph",
-      "align": "left",
-      "role": "normal",
-      "inlines": []
+      "id": "blk_a0146c16d5a3",
+      "type": "heading",
+      "level": 2,
+      "inlines": [
+        {
+          "type": "text",
+          "text": "4.3 批注协作"
+        }
+      ]
     },
     {
-      "id": "ai_collab_h1",
+      "id": "blk_5108de8ca634",
+      "type": "table",
+      "headers": [
+        {
+          "cells": [
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "工具"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "作用"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "关键参数"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            }
+          ]
+        }
+      ],
+      "rows": [
+        {
+          "cells": [
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "list_annotations"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "列出当前文档批注，返回 event_seq 与 open_count"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "status（open / resolved / all）"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            }
+          ]
+        },
+        {
+          "cells": [
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "wait_for_annotation_updates"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "长等待批注变更（新增、修改、解决、删除）"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "since_seq、status、timeout_sec（1–55）"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            }
+          ]
+        },
+        {
+          "cells": [
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "resolve_annotation"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "将批注标记为已解决并可附解决说明"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "annotation_id、resolution、base_rev"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            }
+          ]
+        },
+        {
+          "cells": [
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "delete_annotation"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "删除指定批注"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "annotation_id、base_rev"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "blk_e6c5442daf42",
+      "type": "heading",
+      "level": 2,
+      "inlines": [
+        {
+          "type": "text",
+          "text": "4.4 导出与标签页"
+        }
+      ]
+    },
+    {
+      "id": "blk_5047bd5e849d",
+      "type": "table",
+      "headers": [
+        {
+          "cells": [
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "工具"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "作用"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "关键参数"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            }
+          ]
+        }
+      ],
+      "rows": [
+        {
+          "cells": [
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "export_document"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "将当前文档导出为 html、docx 或 json 到指定路径"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "format、output_path"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            }
+          ]
+        },
+        {
+          "cells": [
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "list_tabs"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "列出工作台窗口、标签及当前选中标签"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "—"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            }
+          ]
+        },
+        {
+          "cells": [
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "select_tab"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "切换到指定标签并等待界面确认"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "标签标识"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            }
+          ]
+        },
+        {
+          "cells": [
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "close_tab"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "关闭指定标签并等待保存与界面确认"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "标签标识"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            }
+          ]
+        },
+        {
+          "cells": [
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "list_recent_documents"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "列出工作台最近打开的本地文档"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "—"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            }
+          ]
+        },
+        {
+          "cells": [
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "remove_recent_document"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "从最近文档列表移除路径（不删除文件）"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "path"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "blk_97253becfbb2",
+      "type": "heading",
+      "level": 2,
+      "inlines": [
+        {
+          "type": "text",
+          "text": "4.5 飞书云文档集成（28 个工具）"
+        }
+      ]
+    },
+    {
+      "id": "blk_d3e6f28b04ad",
+      "type": "table",
+      "headers": [
+        {
+          "cells": [
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "分组"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "工具"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            }
+          ]
+        }
+      ],
+      "rows": [
+        {
+          "cells": [
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "导入 / 同步 / 搜索 / 历史"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "sync_to_lark、import_from_lark、search_lark_documents、list_lark_history、revert_lark_history"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            }
+          ]
+        },
+        {
+          "cells": [
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "正文 / 媒体 / 白板 / 脚本"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "lark_update_doc、lark_insert_media、lark_upload_media、lark_preview_media、lark_download_media、lark_download_cover、lark_update_whiteboard、lark_script、lark_history_revert_status"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            }
+          ]
+        },
+        {
+          "cells": [
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "评论"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "lark_list_comments、lark_add_comment、lark_add_reply、lark_update_reply、lark_react_reply、lark_resolve_comment、lark_restore_comment"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            }
+          ]
+        },
+        {
+          "cells": [
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "文件与知识库"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "lark_copy_file、lark_copy_drive_file_raw、lark_update_title、lark_get_permission_setting、lark_list_wiki_spaces、lark_list_wiki_nodes、lark_get_wiki_node"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "blk_420decb029fc",
       "type": "heading",
       "level": 1,
       "inlines": [
         {
           "type": "text",
-          "text": "三、人机实时协同演示记录"
+          "text": "五、文档模型速览"
         }
       ]
     },
     {
-      "id": "ai_collab_tasks",
-      "type": "list",
-      "kind": "task",
-      "items": [
+      "id": "blk_e3e994877b03",
+      "type": "paragraph",
+      "align": "left",
+      "role": "normal",
+      "inlines": [
         {
-          "checked": true,
-          "inlines": [
+          "type": "text",
+          "text": "统一文档模型由 "
+        },
+        {
+          "type": "text",
+          "text": "doc-core",
+          "marks": [
             {
-              "type": "text",
-              "text": "AI Agent 通过 MCP (base_rev=10) 局部精准 Patch 成功"
+              "type": "code"
             }
           ]
         },
         {
-          "checked": false,
-          "inlines": [
+          "type": "text",
+          "text": " 定义，顶层字段包括 "
+        },
+        {
+          "type": "text",
+          "text": "schema_version",
+          "marks": [
             {
-              "type": "text",
-              "text": "请弟弟在界面里任意修改几句话，我再读取你的最新改动"
+              "type": "code"
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "text": "、"
+        },
+        {
+          "type": "text",
+          "text": "doc_id",
+          "marks": [
+            {
+              "type": "code"
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "text": "、"
+        },
+        {
+          "type": "text",
+          "text": "meta",
+          "marks": [
+            {
+              "type": "code"
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "text": "、"
+        },
+        {
+          "type": "text",
+          "text": "rev",
+          "marks": [
+            {
+              "type": "code"
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "text": "、"
+        },
+        {
+          "type": "text",
+          "text": "blocks",
+          "marks": [
+            {
+              "type": "code"
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "text": " 与 "
+        },
+        {
+          "type": "text",
+          "text": "annotations",
+          "marks": [
+            {
+              "type": "code"
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "text": "。每个块都带稳定唯一 "
+        },
+        {
+          "type": "text",
+          "text": "id",
+          "marks": [
+            {
+              "type": "code"
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "text": "，以支持双端协同与局部 Patch（省略时由服务端自动分配）。"
+        }
+      ]
+    },
+    {
+      "id": "blk_7976739026b8",
+      "type": "code_block",
+      "language": "json",
+      "code": "{\n  \"schema_version\": \"1.0\",\n  \"doc_id\": \"be0cdf7a-8e2d-47df-bc55-45467b50be09\",\n  \"meta\": {\n    \"title\": \"文档标题\",\n    \"subtitle\": null,\n    \"authors\": [\"作者\"],\n    \"date\": \"2026-12-21\",\n    \"summary\": null\n  },\n  \"rev\": 1,\n  \"blocks\": [],\n  \"annotations\": []\n}"
+    },
+    {
+      "id": "blk_a1b688c02055",
+      "type": "heading",
+      "level": 2,
+      "inlines": [
+        {
+          "type": "text",
+          "text": "5.1 块类型"
+        }
+      ]
+    },
+    {
+      "id": "blk_240a1e741e67",
+      "type": "table",
+      "headers": [
+        {
+          "cells": [
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "类型"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "关键字段"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "说明"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            }
+          ]
+        }
+      ],
+      "rows": [
+        {
+          "cells": [
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "heading"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "level、inlines"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "1–6 级标题"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            }
+          ]
+        },
+        {
+          "cells": [
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "paragraph"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "role（normal / lead / caption）、align、inlines"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "常规 / 导语 / 图注段落"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            }
+          ]
+        },
+        {
+          "cells": [
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "list"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "kind（unordered / ordered / task）、items（checked、children）"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "有序 / 无序 / 任务列表，可递归嵌套子块"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            }
+          ]
+        },
+        {
+          "cells": [
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "callout"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "variant（info / tip / warning / danger）、title、blocks"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "语义提示框，可嵌套子块"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            }
+          ]
+        },
+        {
+          "cells": [
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "code_block"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "language、filename、code"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "代码块，支持文件名与语言栏"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            }
+          ]
+        },
+        {
+          "cells": [
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "table"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "headers、rows、col_widths、alignments、caption"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "单元格支持 colspan / rowspan 合并"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            }
+          ]
+        },
+        {
+          "cells": [
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "image"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "src、alt、caption、width_percent、align"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "本地相对路径图片自动解析并内联"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            }
+          ]
+        },
+        {
+          "cells": [
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "quote"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "inlines、attribution"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "引用块"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            }
+          ]
+        },
+        {
+          "cells": [
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "grid"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "columns（width_ratio、blocks）"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "多栏布局，支持图片并排"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            }
+          ]
+        },
+        {
+          "cells": [
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "toc"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "max_depth、title"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "目录"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            }
+          ]
+        },
+        {
+          "cells": [
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "divider / page_break"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "—"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "分隔线 / 分页符"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
             }
           ]
         }
       ]
     },
     {
-      "id": "blk_h7g10zno",
+      "id": "blk_ef4524e9958d",
+      "type": "heading",
+      "level": 2,
+      "inlines": [
+        {
+          "type": "text",
+          "text": "5.2 行内节点与语义标记"
+        }
+      ]
+    },
+    {
+      "id": "blk_592ecff4a24c",
       "type": "paragraph",
       "align": "left",
       "role": "normal",
-      "inlines": []
+      "inlines": [
+        {
+          "type": "text",
+          "text": "行内节点只有两种："
+        },
+        {
+          "type": "text",
+          "text": "text",
+          "marks": [
+            {
+              "type": "code"
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "text": "（text + marks）与 "
+        },
+        {
+          "type": "text",
+          "text": "line_break",
+          "marks": [
+            {
+              "type": "code"
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "text": "。marks 可选 bold、italic、underline、strike、code、highlight、link（href、title）。示例："
+        }
+      ]
     },
     {
-      "id": "blk_live_sync_callout",
+      "id": "blk_ca587cd02b0e",
+      "type": "code_block",
+      "language": "json",
+      "code": "{\n  \"type\": \"paragraph\",\n  \"role\": \"normal\",\n  \"inlines\": [\n    { \"type\": \"text\", \"text\": \"这里是一段\" },\n    { \"type\": \"text\", \"text\": \"加粗文字\", \"marks\": [{ \"type\": \"bold\" }] },\n    { \"type\": \"text\", \"text\": \"，行内代码 \" },\n    { \"type\": \"text\", \"text\": \"patch_document\", \"marks\": [{ \"type\": \"code\" }] },\n    { \"type\": \"text\", \"text\": \" 与 \" },\n    { \"type\": \"text\", \"text\": \"链接\", \"marks\": [{ \"type\": \"link\", \"href\": \"https://example.com\" }] }\n  ]\n}"
+    },
+    {
+      "id": "blk_6de9d25f5793",
+      "type": "heading",
+      "level": 1,
+      "inlines": [
+        {
+          "type": "text",
+          "text": "六、用 patch_document 做增量修改"
+        }
+      ]
+    },
+    {
+      "id": "blk_f4f49c682deb",
+      "type": "paragraph",
+      "align": "left",
+      "role": "normal",
+      "inlines": [
+        {
+          "type": "text",
+          "text": "patch_document 是 Agent 修改文档的首选方式：一次提交 "
+        },
+        {
+          "type": "text",
+          "text": "ops",
+          "marks": [
+            {
+              "type": "code"
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "text": " 数组，按顺序事务性执行，任何一步失败整体回滚。参数 "
+        },
+        {
+          "type": "text",
+          "text": "base_rev",
+          "marks": [
+            {
+              "type": "code"
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "text": " 是乐观锁：与当前文档 rev 不一致时返回 Conflict（携带 expected_rev 与 current_rev），避免覆盖人类刚刚做出的修改。"
+        }
+      ]
+    },
+    {
+      "id": "blk_6925337a1a51",
+      "type": "heading",
+      "level": 2,
+      "inlines": [
+        {
+          "type": "text",
+          "text": "6.1 ops 一览"
+        }
+      ]
+    },
+    {
+      "id": "blk_d631d96391c8",
+      "type": "table",
+      "headers": [
+        {
+          "cells": [
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "op"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "字段"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "作用"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            }
+          ]
+        }
+      ],
+      "rows": [
+        {
+          "cells": [
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "update_meta"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "title / subtitle / authors / date / summary"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "更新文档元信息"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            }
+          ]
+        },
+        {
+          "cells": [
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "update_block"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "block_id、block"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "用新块替换指定块"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            }
+          ]
+        },
+        {
+          "cells": [
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "insert_block_after"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "after_block_id、block"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "在指定块之后插入新块"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            }
+          ]
+        },
+        {
+          "cells": [
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "append_block"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "block"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "追加新块到文档末尾"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            }
+          ]
+        },
+        {
+          "cells": [
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "delete_block"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "block_id"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "删除指定块"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            }
+          ]
+        },
+        {
+          "cells": [
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "add_annotation"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "annotation"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "新增批注"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            }
+          ]
+        },
+        {
+          "cells": [
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "update_annotation"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "annotation_id、comment / status / resolution"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "修改批注内容或状态"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            }
+          ]
+        },
+        {
+          "cells": [
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "resolve_annotation"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "annotation_id、resolution"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "标记批注为已解决并附解决说明"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            }
+          ]
+        },
+        {
+          "cells": [
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "delete_annotation"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "annotation_id"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "删除批注"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "blk_339a7bf57584",
+      "type": "heading",
+      "level": 2,
+      "inlines": [
+        {
+          "type": "text",
+          "text": "6.2 调用示例"
+        }
+      ]
+    },
+    {
+      "id": "blk_535b464effac",
+      "type": "code_block",
+      "language": "json",
+      "code": "{\n  \"base_rev\": 1,\n  \"ops\": [\n    {\n      \"op\": \"append_block\",\n      \"block\": {\n        \"type\": \"heading\",\n        \"level\": 2,\n        \"inlines\": [{ \"type\": \"text\", \"text\": \"新章节\" }]\n      }\n    },\n    {\n      \"op\": \"update_meta\",\n      \"summary\": \"由 Agent 更新的文档摘要\"\n    },\n    {\n      \"op\": \"resolve_annotation\",\n      \"annotation_id\": \"ann_01\",\n      \"resolution\": \"已按批注修改正文\"\n    }\n  ]\n}"
+    },
+    {
+      "id": "blk_ea0855a7c303",
+      "type": "paragraph",
+      "align": "left",
+      "role": "normal",
+      "inlines": [
+        {
+          "type": "text",
+          "text": "省略 "
+        },
+        {
+          "type": "text",
+          "text": "id",
+          "marks": [
+            {
+              "type": "code"
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "text": " 的新增块由服务端分配稳定 block_id；返回结果包含新的 "
+        },
+        {
+          "type": "text",
+          "text": "rev",
+          "marks": [
+            {
+              "type": "code"
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "text": "，下一次修改请携带这个最新 rev。批量修改时建议把相关操作放进同一批 ops，减少 rev 轮换与冲突概率。"
+        }
+      ]
+    },
+    {
+      "id": "blk_cc5faf91dedb",
+      "type": "heading",
+      "level": 1,
+      "inlines": [
+        {
+          "type": "text",
+          "text": "七、批注实时协同"
+        }
+      ]
+    },
+    {
+      "id": "blk_e6a3bbe9a7d9",
+      "type": "paragraph",
+      "align": "left",
+      "role": "normal",
+      "inlines": [
+        {
+          "type": "text",
+          "text": "批注的数据结构包含 "
+        },
+        {
+          "type": "text",
+          "text": "block_id",
+          "marks": [
+            {
+              "type": "code"
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "text": "、"
+        },
+        {
+          "type": "text",
+          "text": "quote",
+          "marks": [
+            {
+              "type": "code"
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "text": "（被批注原文）、"
+        },
+        {
+          "type": "text",
+          "text": "comment",
+          "marks": [
+            {
+              "type": "code"
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "text": "、"
+        },
+        {
+          "type": "text",
+          "text": "prefix",
+          "marks": [
+            {
+              "type": "code"
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "text": "、"
+        },
+        {
+          "type": "text",
+          "text": "suffix",
+          "marks": [
+            {
+              "type": "code"
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "text": "、"
+        },
+        {
+          "type": "text",
+          "text": "status",
+          "marks": [
+            {
+              "type": "code"
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "text": "（open / resolved）、"
+        },
+        {
+          "type": "text",
+          "text": "resolution",
+          "marks": [
+            {
+              "type": "code"
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "text": " 与 "
+        },
+        {
+          "type": "text",
+          "text": "id",
+          "marks": [
+            {
+              "type": "code"
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "text": "。"
+        },
+        {
+          "type": "text",
+          "text": "list_annotations",
+          "marks": [
+            {
+              "type": "code"
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "text": " 返回单调递增的事件序列号 "
+        },
+        {
+          "type": "text",
+          "text": "event_seq",
+          "marks": [
+            {
+              "type": "code"
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "text": " 与待处理数量 "
+        },
+        {
+          "type": "text",
+          "text": "open_count",
+          "marks": [
+            {
+              "type": "code"
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "text": "。"
+        }
+      ]
+    },
+    {
+      "id": "blk_d2cf84f8036b",
+      "type": "heading",
+      "level": 2,
+      "inlines": [
+        {
+          "type": "text",
+          "text": "7.1 长等待感知变更"
+        }
+      ]
+    },
+    {
+      "id": "blk_95d13ac1dcfe",
+      "type": "paragraph",
+      "align": "left",
+      "role": "normal",
+      "inlines": [
+        {
+          "type": "text",
+          "text": "调用 "
+        },
+        {
+          "type": "text",
+          "text": "wait_for_annotation_updates",
+          "marks": [
+            {
+              "type": "code"
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "text": "：若已存在比 "
+        },
+        {
+          "type": "text",
+          "text": "since_seq",
+          "marks": [
+            {
+              "type": "code"
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "text": " 更新的批注变更则立即返回，否则异步等待直到变更发生或超时。返回 "
+        },
+        {
+          "type": "text",
+          "text": "{ changed, event_seq, rev, count, open_count, annotations }",
+          "marks": [
+            {
+              "type": "code"
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "text": "。"
+        }
+      ]
+    },
+    {
+      "id": "blk_63eeae95d407",
+      "type": "code_block",
+      "language": "json",
+      "code": "{\n  \"since_seq\": 0,\n  \"status\": \"open\",\n  \"timeout_sec\": 25\n}"
+    },
+    {
+      "id": "blk_056abb71bce6",
+      "type": "list",
+      "kind": "unordered",
+      "items": [
+        {
+          "inlines": [
+            {
+              "type": "text",
+              "text": "since_seq",
+              "marks": [
+                {
+                  "type": "code"
+                }
+              ]
+            },
+            {
+              "type": "text",
+              "text": "：可选，默认取调用时刻的当前 event_seq；首次检查传 "
+            },
+            {
+              "type": "text",
+              "text": "0",
+              "marks": [
+                {
+                  "type": "code"
+                }
+              ]
+            },
+            {
+              "type": "text",
+              "text": " 可立即拿到已有批注。"
+            }
+          ]
+        },
+        {
+          "inlines": [
+            {
+              "type": "text",
+              "text": "status",
+              "marks": [
+                {
+                  "type": "code"
+                }
+              ]
+            },
+            {
+              "type": "text",
+              "text": "：可选，open / resolved / all，默认 open。"
+            }
+          ]
+        },
+        {
+          "inlines": [
+            {
+              "type": "text",
+              "text": "timeout_sec",
+              "marks": [
+                {
+                  "type": "code"
+                }
+              ]
+            },
+            {
+              "type": "text",
+              "text": "：可选，默认 25，自动限制在 1–55 秒。"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "blk_3ef3819531cf",
+      "type": "heading",
+      "level": 2,
+      "inlines": [
+        {
+          "type": "text",
+          "text": "7.2 推荐闭环"
+        }
+      ]
+    },
+    {
+      "id": "blk_946fdbfdaafe",
+      "type": "list",
+      "kind": "ordered",
+      "items": [
+        {
+          "inlines": [
+            {
+              "type": "text",
+              "text": "先调用 "
+            },
+            {
+              "type": "text",
+              "text": "list_annotations",
+              "marks": [
+                {
+                  "type": "code"
+                }
+              ]
+            },
+            {
+              "type": "text",
+              "text": "（或 "
+            },
+            {
+              "type": "text",
+              "text": "wait_for_annotation_updates",
+              "marks": [
+                {
+                  "type": "code"
+                }
+              ]
+            },
+            {
+              "type": "text",
+              "text": " 传 since_seq: 0），拿到待处理批注与当前 "
+            },
+            {
+              "type": "text",
+              "text": "rev / event_seq",
+              "marks": [
+                {
+                  "type": "code"
+                }
+              ]
+            },
+            {
+              "type": "text",
+              "text": "。"
+            }
+          ]
+        },
+        {
+          "inlines": [
+            {
+              "type": "text",
+              "text": "按批注执行 "
+            },
+            {
+              "type": "text",
+              "text": "patch_document",
+              "marks": [
+                {
+                  "type": "code"
+                }
+              ]
+            },
+            {
+              "type": "text",
+              "text": "（携带 base_rev），在同一批 ops 中附带 "
+            },
+            {
+              "type": "text",
+              "text": "resolve_annotation",
+              "marks": [
+                {
+                  "type": "code"
+                }
+              ]
+            },
+            {
+              "type": "text",
+              "text": " 写入解决说明。"
+            }
+          ]
+        },
+        {
+          "inlines": [
+            {
+              "type": "text",
+              "text": "用最新 event_seq 继续调用 "
+            },
+            {
+              "type": "text",
+              "text": "wait_for_annotation_updates",
+              "marks": [
+                {
+                  "type": "code"
+                }
+              ]
+            },
+            {
+              "type": "text",
+              "text": "，监听下一条批注。"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "blk_cf5def240210",
+      "type": "heading",
+      "level": 2,
+      "inlines": [
+        {
+          "type": "text",
+          "text": "7.3 REST SSE 事件流"
+        }
+      ]
+    },
+    {
+      "id": "blk_b6b491e3ce49",
+      "type": "paragraph",
+      "align": "left",
+      "role": "normal",
+      "inlines": [
+        {
+          "type": "text",
+          "text": "REST 客户端可用 "
+        },
+        {
+          "type": "text",
+          "text": "GET /api/events",
+          "marks": [
+            {
+              "type": "code"
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "text": " 建立 SSE 连接，复用同一 Bearer 认证并拒绝带浏览器 Origin 的请求，支持 "
+        },
+        {
+          "type": "text",
+          "text": "since_seq",
+          "marks": [
+            {
+              "type": "code"
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "text": " 查询参数。连接建立后先推送一条 snapshot，随后实时推送 "
+        },
+        {
+          "type": "text",
+          "text": "annotation_changed",
+          "marks": [
+            {
+              "type": "code"
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "text": "、"
+        },
+        {
+          "type": "text",
+          "text": "doc_updated",
+          "marks": [
+            {
+              "type": "code"
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "text": "、"
+        },
+        {
+          "type": "text",
+          "text": "tab_changed",
+          "marks": [
+            {
+              "type": "code"
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "text": " 事件，每 15 秒发送 "
+        },
+        {
+          "type": "text",
+          "text": ": keepalive",
+          "marks": [
+            {
+              "type": "code"
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "text": " 心跳。若客户端消费过慢触发缓冲溢出，服务端会发送 "
+        },
+        {
+          "type": "text",
+          "text": "lagged",
+          "marks": [
+            {
+              "type": "code"
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "text": " 并紧随最新 snapshot，此时请重新拉取全量文档与批注状态。"
+        }
+      ]
+    },
+    {
+      "id": "blk_63065e60d0db",
       "type": "callout",
-      "variant": "tip",
-      "title": "Antigravity 实时协同已连通",
+      "variant": "warning",
+      "title": "长等待超时配置",
       "blocks": [
         {
-          "id": "blk_live_sync_p",
+          "id": "blk_b8a8049188a4",
           "type": "paragraph",
           "align": "left",
           "role": "normal",
           "inlines": [
             {
               "type": "text",
-              "text": "本次通过免复制配对授权（已加入白名单）直接经 MCP 写入，无需手动刷新，桌面端已实时同步。"
+              "text": "json2docx-mcp 桥接程序单次 HTTP 请求超时为 300 秒，可完整覆盖 55 秒长等待；如果客户端自带较短超时（例如 30 秒），需要调大到 60 秒以上。"
             }
           ]
+        }
+      ]
+    },
+    {
+      "id": "blk_2e64e6103f51",
+      "type": "heading",
+      "level": 1,
+      "inlines": [
+        {
+          "type": "text",
+          "text": "八、模板与本地历史"
+        }
+      ]
+    },
+    {
+      "id": "blk_cc8e2eb66d72",
+      "type": "heading",
+      "level": 2,
+      "inlines": [
+        {
+          "type": "text",
+          "text": "8.1 内置模板"
+        }
+      ]
+    },
+    {
+      "id": "blk_38e9d73577c6",
+      "type": "paragraph",
+      "align": "left",
+      "role": "normal",
+      "inlines": [
+        {
+          "type": "text",
+          "text": "用 "
+        },
+        {
+          "type": "text",
+          "text": "list_templates",
+          "marks": [
+            {
+              "type": "code"
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "text": " 查看模板，用 "
+        },
+        {
+          "type": "text",
+          "text": "create_from_template",
+          "marks": [
+            {
+              "type": "code"
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "text": " 从模板创建文档并打开新标签。当前提供 4 个模板："
+        }
+      ]
+    },
+    {
+      "id": "blk_f5b4b8d7988b",
+      "type": "table",
+      "headers": [
+        {
+          "cells": [
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "模板 id"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "名称"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "内容结构"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            }
+          ]
+        }
+      ],
+      "rows": [
+        {
+          "cells": [
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "weekly-report"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "研发/产品周报"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "核心进展、任务完成清单、关键指标表、风险提示与下周计划"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            }
+          ]
+        },
+        {
+          "cells": [
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "tech-rfc"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "技术方案评审 (RFC)"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "背景目标、Mermaid 架构流程图、接口示例与风险评估"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            }
+          ]
+        },
+        {
+          "cells": [
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "project-proposal"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "项目立项书"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "立项结论、里程碑排期表、资源预算与预期收益"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            }
+          ]
+        },
+        {
+          "cells": [
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "postmortem"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "故障/项目复盘报告"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            },
+            {
+              "inlines": [
+                {
+                  "type": "text",
+                  "text": "事件概览、时间线表、根因分析与改进 Action 清单"
+                }
+              ],
+              "colspan": 1,
+              "rowspan": 1
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "blk_c84c9ac970a2",
+      "type": "heading",
+      "level": 2,
+      "inlines": [
+        {
+          "type": "text",
+          "text": "8.2 本地历史快照"
+        }
+      ]
+    },
+    {
+      "id": "blk_1b808f777daa",
+      "type": "list",
+      "kind": "unordered",
+      "items": [
+        {
+          "inlines": [
+            {
+              "type": "text",
+              "text": "list_history",
+              "marks": [
+                {
+                  "type": "code"
+                }
+              ]
+            },
+            {
+              "type": "text",
+              "text": "：列出当前工作台的本地历史快照。"
+            }
+          ]
+        },
+        {
+          "inlines": [
+            {
+              "type": "text",
+              "text": "get_history_diff",
+              "marks": [
+                {
+                  "type": "code"
+                }
+              ]
+            },
+            {
+              "type": "text",
+              "text": "：读取本地历史快照的差异。"
+            }
+          ]
+        },
+        {
+          "inlines": [
+            {
+              "type": "text",
+              "text": "restore_history",
+              "marks": [
+                {
+                  "type": "code"
+                }
+              ]
+            },
+            {
+              "type": "text",
+              "text": "：恢复本地历史快照并同步界面。"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "blk_79413962c667",
+      "type": "heading",
+      "level": 1,
+      "inlines": [
+        {
+          "type": "text",
+          "text": "九、导出、质检与飞书同步"
+        }
+      ]
+    },
+    {
+      "id": "blk_d04024d88950",
+      "type": "list",
+      "kind": "unordered",
+      "items": [
+        {
+          "inlines": [
+            {
+              "type": "text",
+              "text": "export_document",
+              "marks": [
+                {
+                  "type": "code"
+                }
+              ]
+            },
+            {
+              "type": "text",
+              "text": "：format 取 "
+            },
+            {
+              "type": "text",
+              "text": "html",
+              "marks": [
+                {
+                  "type": "code"
+                }
+              ]
+            },
+            {
+              "type": "text",
+              "text": " / "
+            },
+            {
+              "type": "text",
+              "text": "docx",
+              "marks": [
+                {
+                  "type": "code"
+                }
+              ]
+            },
+            {
+              "type": "text",
+              "text": " / "
+            },
+            {
+              "type": "text",
+              "text": "json",
+              "marks": [
+                {
+                  "type": "code"
+                }
+              ]
+            },
+            {
+              "type": "text",
+              "text": "，output_path 写本地文件；HTML 导出为自包含单文件（内嵌本地图片与主题 CSS）。"
+            }
+          ]
+        },
+        {
+          "inlines": [
+            {
+              "type": "text",
+              "text": "run_plugins_lint",
+              "marks": [
+                {
+                  "type": "code"
+                }
+              ]
+            },
+            {
+              "type": "text",
+              "text": "：运行已挂载的质检插件，返回当前文档的排版与结构诊断列表；"
+            },
+            {
+              "type": "text",
+              "text": "list_plugins",
+              "marks": [
+                {
+                  "type": "code"
+                }
+              ]
+            },
+            {
+              "type": "text",
+              "text": " 查看已挂载的插件。"
+            }
+          ]
+        },
+        {
+          "inlines": [
+            {
+              "type": "text",
+              "text": "sync_to_lark",
+              "marks": [
+                {
+                  "type": "code"
+                }
+              ]
+            },
+            {
+              "type": "text",
+              "text": "：把当前文档编译为飞书原生 XML，经 lark-cli 自动创建或更新飞书云文档；"
+            },
+            {
+              "type": "text",
+              "text": "force_create",
+              "marks": [
+                {
+                  "type": "code"
+                }
+              ]
+            },
+            {
+              "type": "text",
+              "text": " 可强制新建。"
+            }
+          ]
+        },
+        {
+          "inlines": [
+            {
+              "type": "text",
+              "text": "import_from_lark",
+              "marks": [
+                {
+                  "type": "code"
+                }
+              ]
+            },
+            {
+              "type": "text",
+              "text": "：从飞书链接导入文档并在工作台打开；"
+            },
+            {
+              "type": "text",
+              "text": "search_lark_documents",
+              "marks": [
+                {
+                  "type": "code"
+                }
+              ]
+            },
+            {
+              "type": "text",
+              "text": " 搜索飞书云文档；"
+            },
+            {
+              "type": "text",
+              "text": "list_lark_history",
+              "marks": [
+                {
+                  "type": "code"
+                }
+              ]
+            },
+            {
+              "type": "text",
+              "text": " 与 "
+            },
+            {
+              "type": "text",
+              "text": "revert_lark_history",
+              "marks": [
+                {
+                  "type": "code"
+                }
+              ]
+            },
+            {
+              "type": "text",
+              "text": " 查看与回滚飞书云文档历史版本。"
+            }
+          ]
+        },
+        {
+          "inlines": [
+            {
+              "type": "text",
+              "text": "其余 "
+            },
+            {
+              "type": "text",
+              "text": "lark_*",
+              "marks": [
+                {
+                  "type": "code"
+                }
+              ]
+            },
+            {
+              "type": "text",
+              "text": " 细粒度工具覆盖：正文定向更新、媒体上传/预览/下载、白板更新、脚本与草稿校验、评论增删改与表情回应、文件复制与重命名、权限查看、知识空间与节点查询。"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "blk_4056d2754adf",
+      "type": "heading",
+      "level": 1,
+      "inlines": [
+        {
+          "type": "text",
+          "text": "十、注意事项与已知限制"
+        }
+      ]
+    },
+    {
+      "id": "blk_3fd3cb20e775",
+      "type": "list",
+      "kind": "unordered",
+      "items": [
+        {
+          "inlines": [
+            {
+              "type": "text",
+              "text": "编辑器中某些临时文字格式（字体、字号、颜色、上下标）尚未完整进入统一文档模型，不能认为这些格式已经具备保存、导出和 Agent 控制的完整能力。"
+            }
+          ]
+        },
+        {
+          "inlines": [
+            {
+              "type": "text",
+              "text": "save_document_as",
+              "marks": [
+                {
+                  "type": "code"
+                }
+              ]
+            },
+            {
+              "type": "text",
+              "text": " 必须提供 "
+            },
+            {
+              "type": "text",
+              "text": "base_rev",
+              "marks": [
+                {
+                  "type": "code"
+                }
+              ]
+            },
+            {
+              "type": "text",
+              "text": "，默认不覆盖已有文件。"
+            }
+          ]
+        },
+        {
+          "inlines": [
+            {
+              "type": "text",
+              "text": "select_tab",
+              "marks": [
+                {
+                  "type": "code"
+                }
+              ]
+            },
+            {
+              "type": "text",
+              "text": " 与 "
+            },
+            {
+              "type": "text",
+              "text": "close_tab",
+              "marks": [
+                {
+                  "type": "code"
+                }
+              ]
+            },
+            {
+              "type": "text",
+              "text": " 会等待界面确认；存在未保存的未命名文档时不会替用户放弃内容；不能通过 Agent 关闭窗口的最后一个标签。"
+            }
+          ]
+        },
+        {
+          "inlines": [
+            {
+              "type": "text",
+              "text": "编辑器自动保存会核对标签上一次确认的磁盘内容；如果其他标签、窗口或 Agent 已写入新内容，旧标签保存会报告冲突并保留本地编辑。请先导出本地内容，再重新打开磁盘版本处理。"
+            }
+          ]
+        },
+        {
+          "inlines": [
+            {
+              "type": "text",
+              "text": "桌面程序重启后令牌会重新生成，需要重新复制连接配置；仅本次允许的授权随程序退出失效。"
+            }
+          ]
+        },
+        {
+          "inlines": [
+            {
+              "type": "text",
+              "text": "接口只监听本机地址并拒绝浏览器 Origin 请求，请勿将令牌粘贴到公开位置。"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "blk_d29ae383e018",
+      "type": "divider"
+    },
+    {
+      "id": "blk_10bbbc214897",
+      "type": "paragraph",
+      "align": "left",
+      "role": "caption",
+      "inlines": [
+        {
+          "type": "text",
+          "text": "本文档由 Agent 通过 Json2docx 本地 MCP / REST 接口生成，可继续用 patch_document 增量维护。"
         }
       ]
     }
   ],
   "annotations": [
     {
-      "id": "ann_test_04",
-      "block_id": "rep_tasks",
-      "quote": "外部自定义模板包导入",
-      "prefix": "下一阶段：",
-      "suffix": "（doc-template）",
-      "comment": "顺手放一条已解决的批注，方便切到“已解决”筛选栏一起验收。",
+      "id": "85f3f2cb-4005-4e1c-afd4-9b0769596b04",
+      "block_id": "blk_1667d77732ad",
+      "quote": " 先连上，再动手",
+      "prefix": "[TIP]",
+      "suffix": "\n桌面窗口底部点击「复制 Age",
+      "comment": "这一块ai味太重",
       "status": "resolved",
-      "resolution": "已记录到下一阶段排期，等批注交互验收完再推进。",
-      "created_at_ms": 1797654880000,
-      "updated_at_ms": 1797654930000
+      "resolution": "已改写：标题从「先连上，再动手」改为「首次连接」，正文改为直述操作步骤，并补充配对授权/「信任并记住」可避免每次重启重新复制。",
+      "created_at_ms": 1797820277443,
+      "updated_at_ms": 1797820318116
     },
     {
-      "id": "ann_live_sync_01",
-      "block_id": "blk_live_sync_p",
-      "quote": "直接经 MCP 写入",
-      "prefix": "（已加入白名单）",
-      "suffix": "，无需手动刷新",
-      "comment": "这条批注和上面的提示框都是刚刚通过白名单 MCP 实时推送过来的，看看是不是已经直接亮在你屏幕上了～",
+      "id": "71fe53b9-f51e-4bca-8d86-031ef296a518",
+      "block_id": "blk_512fe3a85853",
+      "quote": "此处画板",
+      "prefix": "监听、模板、历史与标签页控制。\n",
+      "suffix": "\n[TIP] 首次连接\n在桌面窗",
+      "comment": "在这个地方插入本文思维导图画板",
       "status": "resolved",
-      "created_at_ms": 1797657124180,
-      "updated_at_ms": 1797657134942
+      "resolution": "已在原位置插入本文结构思维导图：以 Mermaid mindmap 块（code_block language=mermaid）实现，对应文档十章的层级结构，桌面端 Mermaid 预览区实时渲染。",
+      "created_at_ms": 1797820452657,
+      "updated_at_ms": 1797820546690
     }
   ]
 }

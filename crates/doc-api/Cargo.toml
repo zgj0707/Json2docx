@@ -14,11 +14,13 @@ doc-html = { path = "../doc-html" }
 doc-docx = { path = "../doc-docx" }
 doc-plugin = { path = "../doc-plugin" }
 axum.workspace = true
-tokio.workspace = true
+futures-core = "0.3"
+tokio = { workspace = true, features = ["time"] }
 serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["io-util"] }
 tower = { version = "0.5", features = ["util"] }
 zip.workspace = true

@@ -44,6 +44,7 @@ import {
   GitBranch,
   Highlighter,
   History,
+  Home,
   ImagePlus,
   Italic,
   Link2,
@@ -105,6 +106,8 @@ import type {
   ExportResult,
   ExternalDocUpdate,
   Inline,
+  LarkDriveFileItem,
+  LarkDriveFileListResult,
   LarkHistoryEntry,
   LarkImportProgress,
   LarkSearchItem,
@@ -129,6 +132,30 @@ interface AnnotationSelection {
   suffix: string;
   top: number;
   left: number;
+}
+
+interface PainterStyle {
+  bold: boolean;
+  italic: boolean;
+  underline: boolean;
+  strike: boolean;
+  highlight: boolean;
+  code: boolean;
+  superscript: boolean;
+  subscript: boolean;
+  color?: string;
+  fontFamily?: string;
+  fontSize?: string;
+  link?: { href: string; title?: string | null } | null;
+  blockType: "heading" | "paragraph" | "other";
+  headingLevel?: 1 | 2 | 3 | 4 | 5 | 6;
+  textAlign?: "left" | "center" | "right" | "justify";
+  paragraphRole?: string;
+}
+
+interface FormatPainterState {
+  mode: "once" | "locked";
+  style: PainterStyle;
 }
 
 interface TabEntry {
@@ -194,6 +221,17 @@ export default function App() {
   const [previewWidth, setPreviewWidth] = useState<number>(() => Math.min(400, Math.max(300, Math.round(window.innerWidth * 0.4))));
   const [resizingPreview, setResizingPreview] = useState<boolean>(false);
   const [fileMenuOpen, setFileMenuOpen] = useState<boolean>(false);
+  const [homeOpen, setHomeOpen] = useState<boolean>(false);
+  const [homeSection, setHomeSection] = useState<"recent" | "lark" | "templates">("recent");
+  const [homeSearch, setHomeSearch] = useState<string>("");
+  const [homeTypeFilter, setHomeTypeFilter] = useState<"all" | "local" | "lark">("all");
+  const [larkHomeTab, setLarkHomeTab] = useState<"cloud" | "local">("cloud");
+  const [larkDriveFiles, setLarkDriveFiles] = useState<LarkDriveFileItem[]>([]);
+  const [larkDriveBusy, setLarkDriveBusy] = useState<boolean>(false);
+  const [larkDriveError, setLarkDriveError] = useState<string>("");
+  const [larkDriveTypeFilter, setLarkDriveTypeFilter] = useState<"all" | "docx" | "folder">("all");
+  const [larkFolderStack, setLarkFolderStack] = useState<{ token: string; name: string }[]>([]);
+  const [larkDriveLoadedOnce, setLarkDriveLoadedOnce] = useState<boolean>(false);
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(true);
   const [historyList, setHistoryList] = useState<DocSnapshotSummary[]>([]);
   const [recentDocs, setRecentDocs] = useState<RecentDocItem[]>([]);
@@ -236,16 +274,7 @@ export default function App() {
   const [diffMap, setDiffMap] = useState<Record<number, DocDiff>>({});
   const [selectionChars, setSelectionChars] = useState<number>(0);
   const [imageTick, setImageTick] = useState<number>(0);
-  const [painterStyle, setPainterStyle] = useState<{
-    bold: boolean;
-    italic: boolean;
-    underline: boolean;
-    strike: boolean;
-    highlight: boolean;
-    color?: string;
-    fontFamily?: string;
-    fontSize?: string;
-  } | null>(null);
+  const [painterState, setPainterState] = useState<FormatPainterState | null>(null);
   const [mdPasteOpen, setMdPasteOpen] = useState<boolean>(false);
   const [mdPasteText, setMdPasteText] = useState<string>("");
   const [coverDataUri, setCoverDataUri] = useState<string>("");
@@ -315,6 +344,28 @@ export default function App() {
       .catch(() => {});
   }, []);
 
+  const loadLarkDriveFiles = useCallback(
+    async (folderToken?: string) => {
+      setLarkDriveBusy(true);
+      setLarkDriveError("");
+      try {
+        const res = await invoke<LarkDriveFileListResult | null>("list_lark_drive_files_cmd", {
+          folderToken: folderToken || null,
+          pageSize: 100,
+          pageToken: null,
+        });
+        setLarkDriveFiles(res?.files ?? []);
+        setLarkDriveLoadedOnce(true);
+      } catch (err) {
+        setLarkDriveError(String(err));
+        setLarkDriveLoadedOnce(true);
+      } finally {
+        setLarkDriveBusy(false);
+      }
+    },
+    []
+  );
+
   const scheduleAutoSave = useCallback(
     (nextDoc: DocumentModel, targetPath: string) => {
       const tabId = activeTabIdRef.current;
@@ -351,8 +402,8 @@ export default function App() {
     [refreshHistory]
   );
 
-  const painterStyleRef = useRef(painterStyle);
-  painterStyleRef.current = painterStyle;
+  const painterStateRef = useRef<FormatPainterState | null>(painterState);
+  painterStateRef.current = painterState;
 
   const editor = useEditor({
     extensions: [
@@ -416,21 +467,6 @@ export default function App() {
         } else {
           setAnnotationSelection(null);
         }
-        const ps = painterStyleRef.current;
-        if (ps) {
-          let chain = ed.chain().focus().unsetAllMarks();
-          chain = ps.bold ? chain.setBold() : chain.unsetBold();
-          chain = ps.italic ? chain.setItalic() : chain.unsetItalic();
-          chain = ps.underline ? chain.setUnderline() : chain.unsetUnderline();
-          chain = ps.strike ? chain.setStrike() : chain.unsetStrike();
-          chain = ps.highlight ? chain.setHighlight() : chain.unsetHighlight();
-          if (ps.color) chain = chain.setColor(ps.color);
-          if (ps.fontFamily) chain = chain.setFontFamily(ps.fontFamily);
-          if (ps.fontSize) chain = chain.setFontSize(ps.fontSize);
-          chain.run();
-          setPainterStyle(null);
-          setToast({ msg: "格式刷已应用到选区" });
-        }
       } else {
         setSelectionChars(0);
         setAnnotationSelection(null);
@@ -468,6 +504,7 @@ export default function App() {
     setActiveAnnotationId(null);
     setAnnotationSelection(null);
     setAnnotationDraft(null);
+    setPainterState(null);
   }, [activeTabId]);
 
   const setEditorDocSilently = useCallback(
@@ -882,6 +919,10 @@ export default function App() {
         setBlockMenu(null);
         setAnnotationDraft(null);
         setAnnotationSelection(null);
+        if (painterStateRef.current) {
+          setPainterState(null);
+          setToast({ msg: "已取消格式刷" });
+        }
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -1016,7 +1057,7 @@ export default function App() {
     e.preventDefault();
     setResizingPreview(true);
     const onMove = (moveEvent: MouseEvent) => {
-      const maxW = Math.max(360, Math.floor(window.innerWidth * 0.65));
+      const maxW = Math.max(300, Math.min(Math.floor(window.innerWidth * 0.6), window.innerWidth - 360));
       const nextWidth = Math.min(maxW, Math.max(300, window.innerWidth - moveEvent.clientX));
       setPreviewWidth(nextWidth);
     };
@@ -1279,6 +1320,7 @@ export default function App() {
 
   const handleOpenRecent = async (path: string) => {
     setFileMenuOpen(false);
+    setHomeOpen(false);
     try {
       const res = await invoke<LoadedDocPayload>("open_recent_doc", { path });
       openPayloadInTab(res, true);
@@ -1302,6 +1344,7 @@ export default function App() {
     try {
       const res = await invoke<LoadedDocPayload | null>("open_json_dialog");
       if (!res) return;
+      setHomeOpen(false);
       openPayloadInTab(res, true);
       setToast({ msg: "已打开文档" });
     } catch (err) {
@@ -1311,6 +1354,7 @@ export default function App() {
 
   const handleNewBlankTab = () => {
     setFileMenuOpen(false);
+    setHomeOpen(false);
     const id = makeTabId();
     const blank = makeBlankDoc(`未命名文档 ${tabs.length + 1}`);
     setTabs((prev) => [...prev, { id, doc: blank, path: "" }]);
@@ -1332,6 +1376,7 @@ export default function App() {
     if (!templateId) return;
     try {
       const res = await invoke<LoadedDocPayload>("apply_structural_template", { templateId });
+      setHomeOpen(false);
       openPayloadInTab(res, true);
       setToast({ msg: "已新建文档" });
     } catch (err) {
@@ -1604,6 +1649,7 @@ export default function App() {
     });
     try {
       const res = await invoke<LoadedDocPayload>("import_from_lark", { url: trimmed });
+      setHomeOpen(false);
       openPayloadInTab(res, true);
       window.setTimeout(() => {
         setLarkImportOpen(false);
@@ -1707,24 +1753,140 @@ export default function App() {
     });
   };
 
-  const handlePickFormatPainter = () => {
-    if (!editor) return;
-    if (painterStyle) {
-      setPainterStyle(null);
-      return;
-    }
+  const collectPainterStyle = useCallback((): PainterStyle | null => {
+    if (!editor) return null;
     const ts = editor.getAttributes("textStyle");
-    setPainterStyle({
+    const linkAttrs = editor.isActive("link") ? editor.getAttributes("link") : null;
+    const linkHref = typeof linkAttrs?.href === "string" ? linkAttrs.href.trim() : "";
+
+    let blockType: PainterStyle["blockType"] = "other";
+    let headingLevel: PainterStyle["headingLevel"];
+    let textAlign: PainterStyle["textAlign"];
+    let paragraphRole: string | undefined;
+
+    if (editor.isActive("heading")) {
+      blockType = "heading";
+      const hAttrs = editor.getAttributes("heading");
+      const rawLevel = Number(hAttrs.level ?? 1);
+      headingLevel = Math.min(6, Math.max(1, Number.isFinite(rawLevel) ? rawLevel : 1)) as PainterStyle["headingLevel"];
+      if (["left", "center", "right", "justify"].includes(String(hAttrs.textAlign))) {
+        textAlign = hAttrs.textAlign as PainterStyle["textAlign"];
+      }
+    } else if (editor.isActive("paragraph")) {
+      blockType = "paragraph";
+      const pAttrs = editor.getAttributes("paragraph");
+      if (["left", "center", "right", "justify"].includes(String(pAttrs.textAlign))) {
+        textAlign = pAttrs.textAlign as PainterStyle["textAlign"];
+      }
+      paragraphRole = typeof pAttrs.paragraphRole === "string" ? pAttrs.paragraphRole : "normal";
+    }
+
+    return {
       bold: editor.isActive("bold"),
       italic: editor.isActive("italic"),
       underline: editor.isActive("underline"),
       strike: editor.isActive("strike"),
       highlight: editor.isActive("highlight"),
-      color: ts.color as string | undefined,
-      fontFamily: ts.fontFamily as string | undefined,
-      fontSize: ts.fontSize as string | undefined,
-    });
-    setToast({ msg: "已采集格式：请用鼠标选中目标文字以应用格式" });
+      code: editor.isActive("code"),
+      superscript: editor.isActive("superscript"),
+      subscript: editor.isActive("subscript"),
+      color: typeof ts.color === "string" ? ts.color : undefined,
+      fontFamily: typeof ts.fontFamily === "string" ? ts.fontFamily : undefined,
+      fontSize: typeof ts.fontSize === "string" ? ts.fontSize : undefined,
+      link: linkHref
+        ? { href: linkHref, title: typeof linkAttrs?.title === "string" ? linkAttrs.title : null }
+        : null,
+      blockType,
+      headingLevel,
+      textAlign,
+      paragraphRole,
+    };
+  }, [editor]);
+
+  const applyFormatPainter = useCallback(() => {
+    const active = painterStateRef.current;
+    if (!editor || !active) return;
+    const { style: ps, mode } = active;
+    const { from, to } = editor.state.selection;
+    const hasTextSelection = to > from;
+
+    let chain = editor.chain().focus(undefined, { scrollIntoView: false });
+
+    // 段落级格式：空选区与非空选区均同步
+    if (ps.blockType === "heading" && ps.headingLevel) {
+      chain = chain.setHeading({ level: ps.headingLevel });
+    } else if (ps.blockType === "paragraph") {
+      chain = chain.setParagraph();
+      if (ps.paragraphRole) {
+        chain = chain.updateAttributes("paragraph", { paragraphRole: ps.paragraphRole });
+      }
+    }
+    if (ps.textAlign) {
+      chain = chain.setTextAlign(ps.textAlign);
+    }
+
+    // 行内格式：仅在拖选了非空文字时应用
+    if (hasTextSelection) {
+      chain = chain.unsetAllMarks();
+      chain = ps.bold ? chain.setBold() : chain.unsetBold();
+      chain = ps.italic ? chain.setItalic() : chain.unsetItalic();
+      chain = ps.underline ? chain.setUnderline() : chain.unsetUnderline();
+      chain = ps.strike ? chain.setStrike() : chain.unsetStrike();
+      chain = ps.highlight ? chain.setHighlight() : chain.unsetHighlight();
+      chain = ps.code ? chain.setCode() : chain.unsetCode();
+      if (ps.superscript) chain = chain.setSuperscript();
+      else if (ps.subscript) chain = chain.setSubscript();
+      if (ps.color) chain = chain.setColor(ps.color);
+      if (ps.fontFamily) chain = chain.setFontFamily(ps.fontFamily);
+      if (ps.fontSize) chain = chain.setFontSize(ps.fontSize);
+      if (ps.link?.href) {
+        chain = chain.setLink({
+          href: ps.link.href,
+          ...(ps.link.title ? { title: ps.link.title } : {}),
+        });
+      }
+    }
+
+    chain.run();
+
+    if (hasTextSelection) {
+      if (mode === "once") {
+        setPainterState(null);
+        setToast({ msg: "格式刷已应用到选区" });
+      } else {
+        setToast({ msg: "已应用格式（连续模式，按 Esc 退出）" });
+      }
+    } else if (ps.blockType !== "other" || ps.textAlign) {
+      if (mode === "once") {
+        setPainterState(null);
+        setToast({ msg: "已应用段落格式（拖选文字可同步行内格式）" });
+      } else {
+        setToast({ msg: "已应用段落格式（连续模式，拖选文字可刷行内格式）" });
+      }
+    } else {
+      setToast({ msg: "请拖动选中目标文字以应用格式" });
+    }
+  }, [editor]);
+
+  const handleFormatPainterClick = (e: ReactMouseEvent<HTMLButtonElement>) => {
+    if (!editor || e.detail >= 2) return;
+    if (painterState) {
+      setPainterState(null);
+      setToast({ msg: "已退出格式刷" });
+      return;
+    }
+    const collected = collectPainterStyle();
+    if (!collected) return;
+    setPainterState({ mode: "once", style: collected });
+    setToast({ msg: "已采集格式：拖选目标文字应用（双击锁定连续刷，Esc 取消）" });
+  };
+
+  const handleFormatPainterDoubleClick = () => {
+    if (!editor) return;
+    const collected = painterState?.style ?? collectPainterStyle();
+    if (!collected) return;
+    setPainterState({ mode: "locked", style: collected });
+    setToast({ msg: "格式刷已锁定连续模式：可多次刷取，按 Esc 或再次点击退出" });
   };
 
   const handleInsertCallout = (variant: "INFO" | "TIP" | "WARNING" | "DANGER") => {
@@ -1826,6 +1988,123 @@ export default function App() {
       }
     }
     setExpandedDiffRev(rev);
+  };
+
+  const handleCopyPermanentAgentConfig = useCallback(async () => {
+    if (!agentApi) return;
+    try {
+      const issued = await invoke<AgentApiInfo | null>("issue_permanent_agent_config", { clientName: null });
+      const target = issued && issued.token ? issued : agentApi;
+      const config = JSON.stringify(
+        { url: target.mcp_url, headers: { Authorization: `Bearer ${target.token}` } },
+        null,
+        2
+      );
+      await copyTextToClipboard(config);
+      void refreshAgentState().catch(() => {});
+      setToast({
+        msg: issued && issued.token
+          ? "已复制永久 Agent 配置（已加入已授权列表，重启不失效）"
+          : "已复制 Agent 配置",
+      });
+    } catch (err) {
+      setToast({ msg: `复制失败: ${String(err)}`, isError: true });
+    }
+  }, [agentApi, refreshAgentState]);
+
+  const homeGroupedDocs = useMemo(() => {
+    const q = homeSearch.trim().toLowerCase();
+    const filtered = recentDocs.filter((item) => {
+      if (homeSection === "lark" && !item.is_lark) return false;
+      if (homeSection === "recent") {
+        if (homeTypeFilter === "lark" && !item.is_lark) return false;
+        if (homeTypeFilter === "local" && item.is_lark) return false;
+      }
+      if (!q) return true;
+      return item.title.toLowerCase().includes(q) || item.path.toLowerCase().includes(q);
+    });
+
+    const now = new Date();
+    const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    const dayMs = 86_400_000;
+    const groups: { label: string; items: RecentDocItem[] }[] = [
+      { label: "今天", items: [] },
+      { label: "7天内", items: [] },
+      { label: "1个月内", items: [] },
+      { label: "更早", items: [] },
+    ];
+    for (const item of filtered) {
+      const ts = item.opened_at_ms || 0;
+      if (ts >= startOfToday) groups[0].items.push(item);
+      else if (ts >= startOfToday - 7 * dayMs) groups[1].items.push(item);
+      else if (ts >= startOfToday - 30 * dayMs) groups[2].items.push(item);
+      else groups[3].items.push(item);
+    }
+    return groups.filter((g) => g.items.length > 0);
+  }, [recentDocs, homeSearch, homeSection, homeTypeFilter]);
+
+  const formatRecentDate = (ms: number) => {
+    if (!ms) return "";
+    const d = new Date(ms);
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, "0");
+    const day = String(d.getDate()).padStart(2, "0");
+    return `${y}-${m}-${day}`;
+  };
+
+  const formatUnixSecDate = (raw: string) => {
+    const sec = Number(raw);
+    if (!Number.isFinite(sec) || sec <= 0) return "";
+    return formatRecentDate(sec * 1000);
+  };
+
+  const filteredLarkDriveFiles = useMemo(() => {
+    const q = homeSearch.trim().toLowerCase();
+    return larkDriveFiles.filter((f) => {
+      if (larkDriveTypeFilter === "docx" && f.doc_type !== "docx" && f.doc_type !== "doc") return false;
+      if (larkDriveTypeFilter === "folder" && f.doc_type !== "folder") return false;
+      if (!q) return true;
+      return f.name.toLowerCase().includes(q) || f.url.toLowerCase().includes(q) || f.token.toLowerCase().includes(q);
+    });
+  }, [larkDriveFiles, homeSearch, larkDriveTypeFilter]);
+
+  const larkTypeLabel = (t: string) => {
+    switch (t) {
+      case "docx": return "云文档";
+      case "doc": return "旧版文档";
+      case "folder": return "文件夹";
+      case "sheet": return "电子表格";
+      case "bitable": return "多维表格";
+      case "slides": return "幻灯片";
+      default: return t || "文件";
+    }
+  };
+
+  const larkTypeBadgeText = (t: string) => {
+    switch (t) {
+      case "docx":
+      case "doc": return "W";
+      case "folder": return "F";
+      case "sheet": return "S";
+      case "bitable": return "B";
+      case "slides": return "P";
+      default: return "L";
+    }
+  };
+
+  const handleOpenLarkDriveItem = (item: LarkDriveFileItem) => {
+    if (item.doc_type === "folder") {
+      setLarkFolderStack((prev) => [...prev, { token: item.token, name: item.name }]);
+      void loadLarkDriveFiles(item.token);
+      return;
+    }
+    if (item.doc_type === "docx" || item.doc_type === "doc") {
+      void handleImportFromLark(item.url);
+      return;
+    }
+    if (item.url) {
+      void invoke("open_path_in_system", { path: item.url });
+    }
   };
 
   const handleExport = async (format: "html" | "docx") => {
@@ -2128,11 +2407,23 @@ export default function App() {
         </div>
 
         <div className="tabs-strip" onMouseDown={(event) => { if (event.target === event.currentTarget) handleTitlebarMouseDown(event); }}>
+          <button
+            type="button"
+            className={`home-tab-btn ${homeOpen ? "active" : ""}`}
+            title="首页（最近打开与新建）"
+            onClick={() => {
+              setHomeOpen(true);
+              refreshRecentDocs();
+            }}
+          >
+            <Home size={14} />
+            <span>首页</span>
+          </button>
           {tabs.map((tab) => {
             const label = tab.path
               ? tab.path.split(/[\\/]/).pop() || tab.doc.meta.title
               : tab.doc.meta.title || "未命名文档";
-            const isActive = tab.id === activeTab?.id;
+            const isActive = !homeOpen && tab.id === activeTab?.id;
             return (
               <div
                 key={tab.id}
@@ -2143,7 +2434,10 @@ export default function App() {
                 className={`doc-tab ${isActive ? "active" : ""} ${
                   dragState?.tabId === tab.id ? "dragging" : ""
                 }`}
-                onClick={() => switchToTab(tab.id)}
+                onClick={() => {
+                  setHomeOpen(false);
+                  switchToTab(tab.id);
+                }}
                 onPointerDown={(e) => startTabPointerDrag(tab.id, e)}
                 title={tab.path ? `${tab.path}\n拖拽可排序，垂直拖出拆分为独立窗口` : label}
               >
@@ -2223,6 +2517,17 @@ export default function App() {
             </button>
             {fileMenuOpen && (
               <div className="dropdown-panel" onMouseLeave={() => setFileMenuOpen(false)}>
+                <button
+                  className="dropdown-item"
+                  onClick={() => {
+                    setFileMenuOpen(false);
+                    setHomeOpen(true);
+                    refreshRecentDocs();
+                  }}
+                >
+                  <Home size={14} /> 返回首页
+                </button>
+                <div className="dropdown-divider" />
                 <button className="dropdown-item" onClick={handleOpenJson}>
                   <FolderOpen size={14} /> 打开 JSON 文档...
                 </button>
@@ -2383,19 +2688,27 @@ export default function App() {
       </div>
 
       {/* ==================== 第 3 层：WPS 白色圆角分组 Ribbon 卡片 ==================== */}
-      {editor && (
+      {!homeOpen && editor && (
         <div className="ribbon-card-wrap">
           <div className="ribbon-card">
             {ribbonTab === "home" && (
               <>
                 <div className="ribbon-group">
                   <button
-                    className={`ribbon-big-btn ${painterStyle ? "active" : ""}`}
-                    title="格式刷：采集当前格式后框选目标文本应用"
-                    onClick={handlePickFormatPainter}
+                    className={`ribbon-big-btn ${painterState ? "active" : ""} ${painterState?.mode === "locked" ? "locked" : ""}`}
+                    aria-pressed={Boolean(painterState)}
+                    title={
+                      painterState?.mode === "locked"
+                        ? "格式刷连续模式已锁定：可反复刷多处，再次点击或按 Esc 退出"
+                        : painterState?.mode === "once"
+                          ? "格式刷单次模式：拖选目标文字应用，双击锁定连续刷，按 Esc 取消"
+                          : "格式刷：单击刷一次，双击锁定连续刷"
+                    }
+                    onClick={handleFormatPainterClick}
+                    onDoubleClick={handleFormatPainterDoubleClick}
                   >
-                    <Paintbrush size={18} color={painterStyle ? "#2563eb" : "#d97706"} />
-                    <span>格式刷</span>
+                    <Paintbrush size={18} color={painterState ? "#2563eb" : "#d97706"} />
+                    <span>{painterState?.mode === "locked" ? "格式刷(连)" : "格式刷"}</span>
                   </button>
                   <button
                     className="ribbon-big-btn"
@@ -2841,6 +3154,402 @@ export default function App() {
       )}
 
       <main className="main-area">
+            {homeOpen ? (
+              <section className="home-shell" aria-label="文档首页">
+                <aside className="home-sidebar">
+                  <button type="button" className="home-primary-btn" onClick={handleNewBlankTab}>
+                    <Plus size={15} />
+                    <span>新建</span>
+                  </button>
+                  <button type="button" className="home-secondary-btn" onClick={handleOpenJson}>
+                    <FolderOpen size={15} />
+                    <span>打开</span>
+                  </button>
+
+                  <nav className="home-nav" aria-label="首页导航">
+                    <button
+                      type="button"
+                      className={`home-nav-item ${homeSection === "recent" ? "active" : ""}`}
+                      onClick={() => setHomeSection("recent")}
+                    >
+                      <History size={15} />
+                      <span>最近</span>
+                    </button>
+                    <button
+                      type="button"
+                      className={`home-nav-item ${homeSection === "lark" ? "active" : ""}`}
+                      onClick={() => {
+                        setHomeSection("lark");
+                        if (!larkDriveLoadedOnce && !larkDriveBusy) {
+                          void loadLarkDriveFiles(larkFolderStack[larkFolderStack.length - 1]?.token);
+                        }
+                      }}
+                    >
+                      <CloudDownload size={15} />
+                      <span>飞书文档</span>
+                    </button>
+                    <button
+                      type="button"
+                      className={`home-nav-item ${homeSection === "templates" ? "active" : ""}`}
+                      onClick={() => setHomeSection("templates")}
+                    >
+                      <Sparkles size={15} />
+                      <span>结构模板</span>
+                    </button>
+                  </nav>
+
+                  <div className="home-storage-card">
+                    <div className="home-storage-title">历史记录持久化</div>
+                    <div className="home-storage-desc">
+                      已记住 {recentDocs.length} 份文档，随用户目录保存，更新版本不会丢失。
+                    </div>
+                  </div>
+                </aside>
+
+                <div className="home-main">
+                  <div className="home-topbar">
+                    <div className="home-heading-wrap">
+                      <h2 className="home-heading">
+                        {homeSection === "recent" ? "最近" : homeSection === "lark" ? "飞书文档" : "结构模板"}
+                      </h2>
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        title="刷新列表"
+                        onClick={() => {
+                          if (homeSection === "lark" && larkHomeTab === "cloud") {
+                            void loadLarkDriveFiles(larkFolderStack[larkFolderStack.length - 1]?.token);
+                          } else {
+                            refreshRecentDocs();
+                          }
+                        }}
+                      >
+                        <RotateCcw size={14} />
+                      </button>
+                    </div>
+                    <div className="home-search-wrap">
+                      <Search size={14} color="#94a3b8" />
+                      <input
+                        className="home-search-input"
+                        placeholder="搜索文档标题或路径..."
+                        value={homeSearch}
+                        onChange={(e) => setHomeSearch(e.target.value)}
+                      />
+                    </div>
+                    {homeSection === "lark" && (
+                      <button
+                        type="button"
+                        className="ui-btn ui-btn-primary"
+                        onClick={() => setLarkImportOpen(true)}
+                      >
+                        <CloudDownload size={14} /> 从飞书导入
+                      </button>
+                    )}
+                  </div>
+
+                  {homeSection === "templates" ? (
+                    <div className="home-template-grid">
+                      {structuralTemplates.length === 0 ? (
+                        <div className="home-empty">暂无可用结构模板</div>
+                      ) : (
+                        structuralTemplates.map((tpl) => (
+                          <button
+                            key={tpl.id}
+                            type="button"
+                            className="home-template-card"
+                            onClick={() => handleApplyStructuralTemplate(tpl.id)}
+                          >
+                            <div className="home-template-icon">
+                              <Sparkles size={18} color="#2563eb" />
+                            </div>
+                            <div className="home-template-name">{tpl.name}</div>
+                            <div className="home-template-desc">{tpl.description}</div>
+                          </button>
+                        ))
+                      )}
+                    </div>
+                  ) : homeSection === "lark" ? (
+                    <>
+                      <div className="home-filter-bar">
+                        <div className="home-lark-controls">
+                          <div className="home-subtabs" role="tablist" aria-label="飞书列表视图">
+                            <button
+                              type="button"
+                              role="tab"
+                              aria-selected={larkHomeTab === "cloud"}
+                              className={`home-subtab ${larkHomeTab === "cloud" ? "active" : ""}`}
+                              onClick={() => {
+                                setLarkHomeTab("cloud");
+                                if (!larkDriveLoadedOnce && !larkDriveBusy) {
+                                  void loadLarkDriveFiles(larkFolderStack[larkFolderStack.length - 1]?.token);
+                                }
+                              }}
+                            >
+                              我的云盘
+                            </button>
+                            <button
+                              type="button"
+                              role="tab"
+                              aria-selected={larkHomeTab === "local"}
+                              className={`home-subtab ${larkHomeTab === "local" ? "active" : ""}`}
+                              onClick={() => setLarkHomeTab("local")}
+                            >
+                              已导入本地
+                            </button>
+                          </div>
+                          {larkHomeTab === "cloud" && (
+                            <select
+                              className="home-filter-select"
+                              aria-label="云盘类型筛选"
+                              value={larkDriveTypeFilter}
+                              onChange={(e) => setLarkDriveTypeFilter(e.target.value as "all" | "docx" | "folder")}
+                            >
+                              <option value="all">全部类型</option>
+                              <option value="docx">云文档 (docx)</option>
+                              <option value="folder">文件夹</option>
+                            </select>
+                          )}
+                        </div>
+                        <span className="home-filter-meta">
+                          {larkHomeTab === "cloud" ? "直连 lark-cli 云盘列表" : "本地已关联飞书的文档"}
+                        </span>
+                      </div>
+
+                      {larkHomeTab === "cloud" ? (
+                        <div className="home-list-scroll">
+                          {larkFolderStack.length > 0 && (
+                            <div className="home-breadcrumb">
+                              <button
+                                type="button"
+                                className="home-breadcrumb-btn"
+                                onClick={() => {
+                                  setLarkFolderStack([]);
+                                  void loadLarkDriveFiles(undefined);
+                                }}
+                              >
+                                我的云盘
+                              </button>
+                              {larkFolderStack.map((folder, idx) => (
+                                <span key={folder.token} className="home-breadcrumb-seg">
+                                  <span>/</span>
+                                  <button
+                                    type="button"
+                                    className="home-breadcrumb-btn"
+                                    onClick={() => {
+                                      const next = larkFolderStack.slice(0, idx + 1);
+                                      setLarkFolderStack(next);
+                                      void loadLarkDriveFiles(folder.token);
+                                    }}
+                                  >
+                                    {folder.name}
+                                  </button>
+                                </span>
+                              ))}
+                            </div>
+                          )}
+
+                          {larkDriveBusy ? (
+                            <div className="home-empty">正在通过 lark-cli 拉取飞书云盘文档列表...</div>
+                          ) : larkDriveError ? (
+                            <div className="home-empty home-error">
+                              拉取失败：{larkDriveError}
+                            </div>
+                          ) : filteredLarkDriveFiles.length === 0 ? (
+                            <div className="home-empty">
+                              {homeSearch.trim() ? "没有匹配的云盘文档" : "当前目录暂无文档"}
+                            </div>
+                          ) : (
+                            filteredLarkDriveFiles.map((item) => {
+                              const importable = item.doc_type === "docx" || item.doc_type === "doc";
+                              const isFolder = item.doc_type === "folder";
+                              return (
+                                <div
+                                  key={`${item.doc_type}_${item.token}`}
+                                  className="home-row"
+                                  onClick={() => handleOpenLarkDriveItem(item)}
+                                  title={item.url || item.name}
+                                >
+                                  <div className="home-row-main">
+                                    <span className={`home-doc-badge type-${item.doc_type}`}>
+                                      {larkTypeBadgeText(item.doc_type)}
+                                    </span>
+                                    <div className="home-row-text">
+                                      <span className="home-row-title">{item.name}</span>
+                                      <span className="home-row-path">{item.url || item.token}</span>
+                                    </div>
+                                  </div>
+                                  <span className="home-row-source">{larkTypeLabel(item.doc_type)}</span>
+                                  <span className="home-row-date">{formatUnixSecDate(item.modified_time)}</span>
+                                  <div className="home-row-actions home-row-actions-wide" onClick={(e) => e.stopPropagation()}>
+                                    {importable && (
+                                      <button
+                                        type="button"
+                                        className="icon-btn"
+                                        title="导入到本地编辑"
+                                        onClick={() => void handleImportFromLark(item.url)}
+                                      >
+                                        <CloudDownload size={13} />
+                                      </button>
+                                    )}
+                                    {!isFolder && item.url && (
+                                      <>
+                                        <button
+                                          type="button"
+                                          className="icon-btn"
+                                          title="复制飞书链接"
+                                          onClick={() => {
+                                            copyTextToClipboard(item.url)
+                                              .then(() => setToast({ msg: "已复制飞书链接" }))
+                                              .catch((err) => setToast({ msg: `复制失败: ${String(err)}`, isError: true }));
+                                          }}
+                                        >
+                                          <Copy size={13} />
+                                        </button>
+                                        <button
+                                          type="button"
+                                          className="icon-btn"
+                                          title="在浏览器打开"
+                                          onClick={() => void invoke("open_path_in_system", { path: item.url })}
+                                        >
+                                          <ExternalLink size={13} />
+                                        </button>
+                                      </>
+                                    )}
+                                  </div>
+                                </div>
+                              );
+                            })
+                          )}
+                        </div>
+                      ) : (
+                        <div className="home-list-scroll">
+                          {homeGroupedDocs.length === 0 ? (
+                            <div className="home-empty">
+                              {homeSearch.trim() ? "没有匹配的本地飞书文档" : "暂无已导入本地的飞书文档"}
+                            </div>
+                          ) : (
+                            homeGroupedDocs.map((group) => (
+                              <div key={group.label} className="home-group">
+                                <div className="home-group-title">{group.label}</div>
+                                {group.items.map((item) => (
+                                  <div
+                                    key={item.path}
+                                    className="home-row"
+                                    onClick={() => void handleOpenRecent(item.path)}
+                                    title={item.path}
+                                  >
+                                    <div className="home-row-main">
+                                      <span className="home-doc-badge lark">L</span>
+                                      <div className="home-row-text">
+                                        <span className="home-row-title">{item.title}</span>
+                                        <span className="home-row-path">{item.path}</span>
+                                      </div>
+                                    </div>
+                                    <span className="home-row-source">飞书云文档</span>
+                                    <span className="home-row-date">{formatRecentDate(item.opened_at_ms)}</span>
+                                    <div className="home-row-actions" onClick={(e) => e.stopPropagation()}>
+                                      <button
+                                        type="button"
+                                        className="icon-btn"
+                                        title="复制路径"
+                                        onClick={() => handleCopyPath(item.path)}
+                                      >
+                                        <Copy size={13} />
+                                      </button>
+                                      <button
+                                        type="button"
+                                        className="icon-btn"
+                                        title="从最近列表移除（不删文件）"
+                                        onClick={() => void handleRemoveRecent(item.path)}
+                                      >
+                                        <Trash2 size={13} />
+                                      </button>
+                                    </div>
+                                  </div>
+                                ))}
+                              </div>
+                            ))
+                          )}
+                        </div>
+                      )}
+                    </>
+                  ) : (
+                    <>
+                      <div className="home-filter-bar">
+                        {homeSection === "recent" ? (
+                          <select
+                            className="home-filter-select"
+                            aria-label="文档类型筛选"
+                            value={homeTypeFilter}
+                            onChange={(e) => setHomeTypeFilter(e.target.value as "all" | "local" | "lark")}
+                          >
+                            <option value="all">全部类型</option>
+                            <option value="local">本地 JSON</option>
+                            <option value="lark">飞书文档</option>
+                          </select>
+                        ) : (
+                          <span className="home-filter-label">仅显示已关联飞书的本地文档</span>
+                        )}
+                        <span className="home-filter-meta">名称 / 位置 / 最近打开</span>
+                      </div>
+
+                      <div className="home-list-scroll">
+                        {homeGroupedDocs.length === 0 ? (
+                          <div className="home-empty">
+                            {homeSearch.trim() ? "没有匹配的文档记录" : "暂无最近打开文档，点击左上角「新建」或「打开」开始"}
+                          </div>
+                        ) : (
+                          homeGroupedDocs.map((group) => (
+                            <div key={group.label} className="home-group">
+                              <div className="home-group-title">{group.label}</div>
+                              {group.items.map((item) => (
+                                <div
+                                  key={item.path}
+                                  className="home-row"
+                                  onClick={() => void handleOpenRecent(item.path)}
+                                  title={item.path}
+                                >
+                                  <div className="home-row-main">
+                                    <span className={`home-doc-badge ${item.is_lark ? "lark" : "local"}`}>
+                                      {item.is_lark ? "L" : "J"}
+                                    </span>
+                                    <div className="home-row-text">
+                                      <span className="home-row-title">{item.title}</span>
+                                      <span className="home-row-path">{item.path}</span>
+                                    </div>
+                                  </div>
+                                  <span className="home-row-source">{item.is_lark ? "飞书云文档" : "我的电脑"}</span>
+                                  <span className="home-row-date">{formatRecentDate(item.opened_at_ms)}</span>
+                                  <div className="home-row-actions" onClick={(e) => e.stopPropagation()}>
+                                    <button
+                                      type="button"
+                                      className="icon-btn"
+                                      title="复制路径"
+                                      onClick={() => handleCopyPath(item.path)}
+                                    >
+                                      <Copy size={13} />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="icon-btn"
+                                      title="从最近列表移除（不删文件）"
+                                      onClick={() => void handleRemoveRecent(item.path)}
+                                    >
+                                      <Trash2 size={13} />
+                                    </button>
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                          ))
+                        )}
+                      </div>
+                    </>
+                  )}
+                </div>
+              </section>
+            ) : (
+            <>
             {sidebarOpen && (
               <aside className="sidebar">
                 <div className="sidebar-section">
@@ -3165,7 +3874,23 @@ export default function App() {
                   onChange={(e) => updateMeta({ subtitle: e.target.value || null })}
                 />
 
-                <div className="tiptap-wrap" onClick={activateAnnotationMark}>
+                <div
+                  className={`tiptap-wrap ${painterState ? "format-painter-active" : ""}`}
+                  onClick={activateAnnotationMark}
+                  onMouseUp={() => {
+                    if (painterStateRef.current) applyFormatPainter();
+                  }}
+                  onKeyUp={(e) => {
+                    if (
+                      painterStateRef.current &&
+                      editor &&
+                      (e.shiftKey || ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"].includes(e.key)) &&
+                      editor.state.selection.to > editor.state.selection.from
+                    ) {
+                      applyFormatPainter();
+                    }
+                  }}
+                >
                   <EditorContent editor={editor} />
                 </div>
 
@@ -3418,6 +4143,8 @@ export default function App() {
             </aside>
           </>
         )}
+            </>
+            )}
       </main>
 
       {annotationSelection && !annotationDraft && (
@@ -3457,9 +4184,9 @@ export default function App() {
           <div className="agent-card-heading">Agent 连接请求</div>
           <div className="agent-pair-name">{pendingPairings[0].client_name}</div>
           <div className="agent-pair-actions">
-            <button type="button" disabled={pairingBusy} onClick={() => void decideAgentPairing(pendingPairings[0].pair_id, "deny")}>拒绝</button>
+            <button type="button" className="agent-primary" autoFocus disabled={pairingBusy} onClick={() => void decideAgentPairing(pendingPairings[0].pair_id, "trust")}>信任并记住（永久）</button>
             <button type="button" disabled={pairingBusy} onClick={() => void decideAgentPairing(pendingPairings[0].pair_id, "allow_once")}>仅本次允许</button>
-            <button type="button" className="agent-primary" disabled={pairingBusy} onClick={() => void decideAgentPairing(pendingPairings[0].pair_id, "trust")}>信任并记住</button>
+            <button type="button" disabled={pairingBusy} onClick={() => void decideAgentPairing(pendingPairings[0].pair_id, "deny")}>拒绝</button>
           </div>
         </section>
       )}
@@ -3470,12 +4197,7 @@ export default function App() {
             <strong>Agent 连接</strong>
             <button type="button" className="icon-btn" aria-label="关闭 Agent 管理" onClick={() => setAgentManagerOpen(false)}><X size={14} /></button>
           </div>
-          <button type="button" className="agent-copy" onClick={() => {
-            const config = JSON.stringify({ url: agentApi.mcp_url, headers: { Authorization: `Bearer ${agentApi.token}` } }, null, 2);
-            copyTextToClipboard(config)
-              .then(() => setToast({ msg: "已复制 Agent 配置" }))
-              .catch((err) => setToast({ msg: `复制失败: ${String(err)}`, isError: true }));
-          }}>复制 Agent 连接配置</button>
+          <button type="button" className="agent-copy" onClick={() => void handleCopyPermanentAgentConfig()}>复制永久 Agent 连接配置</button>
           <div className="agent-list-heading">已授权 Agent</div>
           {trustedAgents.length === 0 ? <div className="agent-empty">暂无已授权 Agent</div> : (
             <ul className="agent-list">
@@ -3494,12 +4216,7 @@ export default function App() {
         <div className="statusbar-group">
           <span>字数 {docStats.chars}</span>
           {selectionChars > 0 && <span>已选 {selectionChars}</span>}
-          {agentApi && <button className="statusbar-toggle-btn" onClick={() => {
-            const config = JSON.stringify({ url: agentApi.mcp_url, headers: { Authorization: `Bearer ${agentApi.token}` } }, null, 2);
-            copyTextToClipboard(config)
-              .then(() => setToast({ msg: "已复制 Agent 配置" }))
-              .catch((err) => setToast({ msg: `复制失败: ${String(err)}`, isError: true }));
-          }}>Agent 配置</button>}
+          {agentApi && <button className="statusbar-toggle-btn" title="复制永久 Agent 连接配置（重启不失效，可在「管理 Agent」中撤销）" onClick={() => void handleCopyPermanentAgentConfig()}>Agent 配置</button>}
           {agentApi && <button type="button" className={`statusbar-toggle-btn ${agentManagerOpen ? "active" : ""}`} onClick={() => {
             setAgentManagerOpen((open) => !open);
             void refreshAgentState().catch(() => {});

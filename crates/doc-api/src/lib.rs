@@ -1,27 +1,45 @@
-use axum::extract::{Path as AxumPath, State};
+use axum::extract::{Path as AxumPath, Query, Request, State};
 use axum::http::{header, StatusCode};
 use axum::middleware::{self, Next};
-use axum::extract::Request;
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use futures_core::Stream;
 use doc_core::{
     apply_patch, canonicalize_document, export_json, validate_document, AnnotationStatus, Block, BlockKind, DocAnnotation,
     build_structural_template, generate_json_schema, list_structural_templates, DocError, DocPatchOp, Document, DocumentMeta, Inline, ThemeTokens, CURRENT_SCHEMA_VERSION,
 };
 use doc_docx::{render_docx, DocxRenderOptions};
 use doc_html::{render_html, HtmlMode, HtmlRenderOptions};
-use doc_plugin::{fetch_document_from_lark, list_lark_history, revert_lark_history, search_lark_docs, sync_document_to_lark, PluginHost};
+use doc_plugin::{
+    add_lark_comment, add_lark_reply, copy_lark_drive_file_raw, copy_lark_file,
+    download_lark_cover, download_lark_media, fetch_document_from_lark,
+    get_lark_history_revert_status, get_lark_permission_setting, get_lark_wiki_node,
+    insert_lark_media, list_lark_comments, list_lark_drive_files, list_lark_history, list_lark_wiki_nodes,
+    list_lark_wiki_spaces, preview_lark_media, react_lark_reply, resolve_lark_comment,
+    restore_lark_comment, revert_lark_history, search_lark_docs, sync_document_to_lark,
+    update_lark_doc, update_lark_reply, update_lark_title, update_lark_whiteboard,
+    upload_lark_media, validate_lark_draft_script, LarkAddCommentRequest, LarkAddReplyRequest,
+    LarkCopyRequest, LarkListCommentsRequest, LarkMediaInsertRequest, LarkMediaUploadRequest,
+    LarkReactReplyRequest, LarkScriptRequest, LarkUpdateReplyRequest, LarkUpdateRequest,
+    LarkUpdateTitleRequest, LarkWhiteboardUpdateRequest, LarkWikiNodeListRequest, PluginHost,
+};
 use std::collections::HashMap;
+use std::convert::Infallible;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs;
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::task::{Context, Poll};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpListener;
+use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
 
 mod auth;
@@ -51,6 +69,65 @@ pub struct WorkspaceWindow {
 pub struct SharedDocState {
     pub doc: Document,
     pub path: String,
+}
+
+/// 实时状态事件类型（用于 SSE 与长等待工具）。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum StoreEventKind {
+    Snapshot,
+    AnnotationChanged,
+    DocUpdated,
+    TabChanged,
+    Lagged,
+}
+
+impl StoreEventKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Snapshot => "snapshot",
+            Self::AnnotationChanged => "annotation_changed",
+            Self::DocUpdated => "doc_updated",
+            Self::TabChanged => "tab_changed",
+            Self::Lagged => "lagged",
+        }
+    }
+}
+
+/// 实时状态事件载荷。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoreEvent {
+    pub seq: u64,
+    pub kind: StoreEventKind,
+    pub doc_id: String,
+    pub rev: u64,
+    pub annotation_count: usize,
+    pub open_annotation_count: usize,
+    pub timestamp_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+const EVENT_CHANNEL_CAPACITY: usize = 128;
+
+fn count_open_annotations(doc: &Document) -> usize {
+    doc.annotations
+        .iter()
+        .filter(|ann| ann.status == AnnotationStatus::Open)
+        .count()
+}
+
+fn build_store_event(seq: u64, kind: StoreEventKind, doc: &Document, message: Option<String>) -> StoreEvent {
+    StoreEvent {
+        seq,
+        kind,
+        doc_id: doc.doc_id.clone(),
+        rev: doc.rev,
+        annotation_count: doc.annotations.len(),
+        open_annotation_count: count_open_annotations(doc),
+        timestamp_ms: now_ms(),
+        message,
+    }
 }
 
 /// 块级 Diff 变更类型。
@@ -480,6 +557,9 @@ pub struct DocumentStore {
     workspace: Arc<RwLock<HashMap<String, WorkspaceWindow>>>,
     workspace_callback: Arc<RwLock<Option<WorkspaceCommandCallback>>>,
     workspace_pending: Arc<Mutex<HashMap<String, std::sync::mpsc::SyncSender<Result<Value, String>>>>>,
+    event_seq: Arc<AtomicU64>,
+    last_annotation_seq: Arc<AtomicU64>,
+    event_tx: broadcast::Sender<StoreEvent>,
 }
 
 impl DocumentStore {
@@ -495,6 +575,7 @@ impl DocumentStore {
             doc: doc.clone(),
             diff: init_diff,
         };
+        let (event_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         Self {
             inner: Arc::new(RwLock::new(SharedDocState {
                 doc,
@@ -508,20 +589,74 @@ impl DocumentStore {
             workspace: Arc::new(RwLock::new(HashMap::new())),
             workspace_callback: Arc::new(RwLock::new(None)),
             workspace_pending: Arc::new(Mutex::new(HashMap::new())),
+            event_seq: Arc::new(AtomicU64::new(0)),
+            last_annotation_seq: Arc::new(AtomicU64::new(0)),
+            event_tx,
         }
+    }
+
+    /// 返回当前单调递增的事件序列号。
+    pub fn current_event_seq(&self) -> u64 {
+        self.event_seq.load(Ordering::SeqCst)
+    }
+
+    /// 返回最近一次批注变更对应的事件序列号。
+    pub fn last_annotation_seq(&self) -> u64 {
+        self.last_annotation_seq.load(Ordering::SeqCst)
+    }
+
+    /// 订阅实时变更事件广播。
+    pub fn subscribe_events(&self) -> broadcast::Receiver<StoreEvent> {
+        self.event_tx.subscribe()
+    }
+
+    /// 生成当前状态对应的快照事件（不递增序列号）。
+    pub fn snapshot_event(&self) -> StoreEvent {
+        let doc = self.snapshot().doc;
+        build_store_event(self.current_event_seq(), StoreEventKind::Snapshot, &doc, None)
+    }
+
+    /// 在不持有写锁的情况下递增序列号并广播实时事件。
+    fn publish_event(&self, kind: StoreEventKind, doc: &Document) -> u64 {
+        let seq = self.event_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        if kind == StoreEventKind::AnnotationChanged {
+            self.last_annotation_seq.fetch_max(seq, Ordering::SeqCst);
+        }
+        let event = build_store_event(seq, kind, doc, None);
+        let _ = self.event_tx.send(event);
+        seq
+    }
+
+    fn publish_doc_event(&self, annotations_changed: bool, doc: &Document) {
+        let kind = if annotations_changed {
+            StoreEventKind::AnnotationChanged
+        } else {
+            StoreEventKind::DocUpdated
+        };
+        self.publish_event(kind, doc);
     }
 
     pub fn api_token(&self) -> &str { self.api_token.as_str() }
 
     pub fn register_workspace(&self, window: String, seq: u64, active_tab_id: String, tabs: Vec<WorkspaceTab>) {
-        if let Ok(mut windows) = self.workspace.write() {
+        let updated = {
+            let Ok(mut windows) = self.workspace.write() else { return; };
             if windows.get(&window).map(|w| w.seq > seq).unwrap_or(false) { return; }
             windows.insert(window.clone(), WorkspaceWindow { window, seq, active_tab_id, tabs });
+            true
+        };
+        if updated {
+            let doc = self.snapshot().doc;
+            self.publish_event(StoreEventKind::TabChanged, &doc);
         }
     }
 
     pub fn remove_workspace(&self, window: &str) {
-        if let Ok(mut windows) = self.workspace.write() { windows.remove(window); }
+        let removed = self.workspace.write().ok().and_then(|mut w| w.remove(window)).is_some();
+        if removed {
+            let doc = self.snapshot().doc;
+            self.publish_event(StoreEventKind::TabChanged, &doc);
+        }
     }
 
     pub fn set_workspace_callback(&self, callback: WorkspaceCommandCallback) {
@@ -633,13 +768,15 @@ impl DocumentStore {
     fn open_from_agent(&self, mut doc: Document, path: String) -> Result<SharedDocState, DocError> {
         canonicalize_document(&mut doc);
         validate_document(&doc).map_err(DocError::validation)?;
-        let updated = {
+        let (updated, annotations_changed) = {
             let mut guard = self.inner.write().expect("DocumentStore lock poisoned");
+            let annotations_changed = guard.doc.annotations != doc.annotations;
             guard.doc = doc;
             guard.path = path;
-            guard.clone()
+            (guard.clone(), annotations_changed)
         };
         self.push_snapshot(&updated.doc, "agent-open");
+        self.publish_doc_event(annotations_changed, &updated.doc);
         if let Ok(cb) = self.on_external_change.read() {
             if let Some(cb) = cb.as_ref() { cb(updated.doc.clone(), updated.path.clone(), "agent-open".into()); }
         }
@@ -682,10 +819,15 @@ impl DocumentStore {
             atomic_write(Path::new(&path), text.as_bytes())?;
         }
         let rev = doc.rev;
+        let annotations_changed = guard.doc.annotations != doc.annotations;
+        let changed = annotations_changed || guard.doc != doc || guard.path != path;
         guard.doc = doc.clone();
         guard.path = path;
         drop(guard);
         self.push_snapshot(&doc, "ui");
+        if changed {
+            self.publish_doc_event(annotations_changed, &doc);
+        }
         Ok(rev)
     }
 
@@ -706,10 +848,15 @@ impl DocumentStore {
             return Err(DocError::Conflict { expected_rev: doc.rev, current_rev: guard.doc.rev });
         }
         let rev = doc.rev;
+        let annotations_changed = guard.doc.annotations != doc.annotations;
+        let changed = annotations_changed || guard.doc != doc || guard.path != path;
         guard.doc = doc.clone();
         guard.path = path;
         drop(guard);
         self.push_snapshot(&doc, "ui");
+        if changed {
+            self.publish_doc_event(annotations_changed, &doc);
+        }
         Ok(rev)
     }
 
@@ -733,11 +880,20 @@ impl DocumentStore {
         }
         let text = export_json(&doc, true)?;
         atomic_write(Path::new(&path), text.as_bytes())?;
+        let mut annotations_changed = false;
+        let mut changed = false;
         if active {
+            annotations_changed = guard.doc.annotations != doc.annotations;
+            changed = annotations_changed || guard.doc != doc;
             guard.doc = doc.clone();
         }
         drop(guard);
-        if active { self.push_snapshot(&doc, "ui"); }
+        if active {
+            self.push_snapshot(&doc, "ui");
+            if changed {
+                self.publish_doc_event(annotations_changed, &doc);
+            }
+        }
         Ok(doc.rev)
     }
 
@@ -748,7 +904,7 @@ impl DocumentStore {
         ops: Vec<DocPatchOp>,
         source: &str,
     ) -> Result<SharedDocState, DocError> {
-        let updated = {
+        let (updated, annotations_changed) = {
             let mut guard = self.inner.write().expect("DocumentStore lock poisoned");
             if let Some(locked_arr) = guard
                 .doc
@@ -780,10 +936,12 @@ impl DocumentStore {
                 let text = export_json(&candidate, true)?;
                 atomic_write(Path::new(&guard.path), text.as_bytes())?;
             }
+            let annotations_changed = guard.doc.annotations != candidate.annotations;
             guard.doc = candidate;
-            guard.clone()
+            (guard.clone(), annotations_changed)
         };
         self.push_snapshot(&updated.doc, source);
+        self.publish_doc_event(annotations_changed, &updated.doc);
 
         if let Ok(cb_guard) = self.on_external_change.read() {
             if let Some(cb) = cb_guard.as_ref() {
@@ -803,7 +961,7 @@ impl DocumentStore {
         canonicalize_document(&mut doc);
         validate_document(&doc).map_err(DocError::validation)?;
 
-        let updated = {
+        let (updated, annotations_changed) = {
             let mut guard = self.inner.write().expect("DocumentStore lock poisoned");
             if let Some(expected) = base_rev {
                 if expected != guard.doc.rev {
@@ -818,10 +976,12 @@ impl DocumentStore {
                 let text = export_json(&doc, true)?;
                 atomic_write(Path::new(&guard.path), text.as_bytes())?;
             }
+            let annotations_changed = guard.doc.annotations != doc.annotations;
             guard.doc = doc;
-            guard.clone()
+            (guard.clone(), annotations_changed)
         };
         self.push_snapshot(&updated.doc, source);
+        self.publish_doc_event(annotations_changed, &updated.doc);
 
         if let Ok(cb_guard) = self.on_external_change.read() {
             if let Some(cb) = cb_guard.as_ref() {
@@ -875,7 +1035,7 @@ impl DocumentStore {
         canonicalize_document(&mut doc);
         validate_document(&doc).map_err(DocError::validation)?;
 
-        let updated = {
+        let (updated, annotations_changed) = {
             let mut guard = self.inner.write().expect("DocumentStore lock poisoned");
             if guard.path != baseline.path || guard.doc.doc_id != source.doc_id ||
                 (guard.doc != baseline.doc && guard.doc != *source) {
@@ -896,10 +1056,12 @@ impl DocumentStore {
                 let text = export_json(&doc, true)?;
                 atomic_write(Path::new(&guard.path), text.as_bytes())?;
             }
+            let annotations_changed = guard.doc.annotations != doc.annotations;
             guard.doc = doc;
-            guard.clone()
+            (guard.clone(), annotations_changed)
         };
         self.push_snapshot(&updated.doc, "lark-sync");
+        self.publish_doc_event(annotations_changed, &updated.doc);
         if let Ok(cb) = self.on_external_change.read() {
             if let Some(cb) = cb.as_ref() {
                 cb(updated.doc.clone(), updated.path.clone(), "lark-sync".into());
@@ -1025,10 +1187,13 @@ async fn health_handler(State(state): State<ApiAppState>) -> impl IntoResponse {
     Json(json!({
         "status": "ok",
         "rev": snap.doc.rev,
+        "event_seq": state.store.current_event_seq(),
         "doc_path": snap.path,
         "endpoints": {
             "rest": "/api/doc",
             "outline": "/api/doc/outline",
+            "annotations": "/api/doc/annotations",
+            "events": "/api/events",
             "patch": "/api/doc/patch",
             "export": "/api/doc/export",
             "mcp": "/mcp"
@@ -1040,7 +1205,7 @@ async fn get_doc_handler(State(state): State<ApiAppState>) -> impl IntoResponse 
     Json(state.store.snapshot())
 }
 
-fn annotations_response(doc: &Document, status: &str) -> Result<Value, DocError> {
+fn filter_annotations<'a>(doc: &'a Document, status: &str) -> Result<Vec<&'a DocAnnotation>, DocError> {
     let filter = match status {
         "all" => None,
         "open" => Some(AnnotationStatus::Open),
@@ -1049,15 +1214,124 @@ fn annotations_response(doc: &Document, status: &str) -> Result<Value, DocError>
             "status", "status 必须为 open、resolved 或 all",
         )])),
     };
-    let annotations: Vec<&DocAnnotation> = doc.annotations.iter()
-        .filter(|ann| filter.map_or(true, |status| ann.status == status))
-        .collect();
-    Ok(json!({ "rev": doc.rev, "count": annotations.len(), "annotations": annotations }))
+    Ok(doc.annotations.iter()
+        .filter(|ann| filter.map_or(true, |s| ann.status == s))
+        .collect())
+}
+
+fn annotations_response(store: &DocumentStore, doc: &Document, status: &str) -> Result<Value, DocError> {
+    let annotations = filter_annotations(doc, status)?;
+    let open_count = count_open_annotations(doc);
+    Ok(json!({
+        "event_seq": store.current_event_seq(),
+        "rev": doc.rev,
+        "count": annotations.len(),
+        "open_count": open_count,
+        "annotations": annotations
+    }))
 }
 
 async fn get_annotations_handler(State(state): State<ApiAppState>) -> impl IntoResponse {
     // "all" is a valid built-in filter and cannot fail.
-    Json(annotations_response(&state.store.snapshot().doc, "all").expect("valid status"))
+    let doc = state.store.snapshot().doc;
+    Json(annotations_response(&state.store, &doc, "all").expect("valid status"))
+}
+
+struct MpscEventStream(mpsc::Receiver<Event>);
+
+impl Stream for MpscEventStream {
+    type Item = Result<Event, Infallible>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.0.poll_recv(cx).map(|opt| opt.map(Ok))
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct EventsQuery {
+    #[serde(default)]
+    since_seq: Option<u64>,
+}
+
+fn sse_from_store_event(ev: &StoreEvent) -> Option<Event> {
+    let data = serde_json::to_string(ev).ok()?;
+    Some(
+        Event::default()
+            .event(ev.kind.as_str())
+            .id(ev.seq.to_string())
+            .data(data),
+    )
+}
+
+async fn sse_events_handler(
+    State(state): State<ApiAppState>,
+    Query(query): Query<EventsQuery>,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let (tx, rx) = mpsc::channel::<Event>(64);
+    let store = state.store.clone();
+    let since_seq = query.since_seq;
+
+    // 先订阅再读快照，避免连接建立瞬间错过并发写入事件。
+    let mut broadcast_rx = store.subscribe_events();
+    let initial = store.snapshot_event();
+
+    tokio::spawn(async move {
+        if let Some(ev) = sse_from_store_event(&initial) {
+            if tx.send(ev).await.is_err() {
+                return;
+            }
+        }
+        let mut last_sent_seq = initial.seq;
+        loop {
+            tokio::select! {
+                _ = tx.closed() => break,
+                received = broadcast_rx.recv() => {
+                    match received {
+                        Ok(store_event) => {
+                            if since_seq.is_some_and(|s| store_event.seq <= s) || store_event.seq <= last_sent_seq {
+                                continue;
+                            }
+                            last_sent_seq = store_event.seq;
+                            if let Some(ev) = sse_from_store_event(&store_event) {
+                                if tx.send(ev).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                            let snap = store.snapshot().doc;
+                            let seq = store.current_event_seq();
+                            let lagged_event = build_store_event(
+                                seq,
+                                StoreEventKind::Lagged,
+                                &snap,
+                                Some(format!("事件流滞后（跳过 {skipped} 条），请重新拉取全量文档与批注状态")),
+                            );
+                            if let Some(ev) = sse_from_store_event(&lagged_event) {
+                                if tx.send(ev).await.is_err() {
+                                    break;
+                                }
+                            }
+                            let snapshot_event = build_store_event(seq, StoreEventKind::Snapshot, &snap, None);
+                            last_sent_seq = seq;
+                            if let Some(ev) = sse_from_store_event(&snapshot_event) {
+                                if tx.send(ev).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }
+        }
+    });
+
+    Sse::new(MpscEventStream(rx)).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(15))
+            .text("keepalive"),
+    )
 }
 
 async fn get_outline_handler(State(state): State<ApiAppState>) -> impl IntoResponse {
@@ -1275,7 +1549,7 @@ fn mcp_err(id: Value, code: i32, message: impl Into<String>) -> Response {
 }
 
 fn mcp_tools_list() -> Value {
-    json!({
+    let mut out = json!({
         "tools": [
             {
                 "name": "get_document",
@@ -1301,8 +1575,20 @@ fn mcp_tools_list() -> Value {
             },
             {
                 "name": "list_annotations",
-                "description": "列出当前文档批注，可按处理状态筛选",
+                "description": "列出当前文档批注，可按处理状态筛选，并返回 event_seq 与 open_count 供实时监听使用",
                 "inputSchema": { "type": "object", "properties": { "status": { "type": "string", "enum": ["open", "resolved", "all"], "default": "all" } } }
+            },
+            {
+                "name": "wait_for_annotation_updates",
+                "description": "异步等待批注变更（新增、修改、解决或删除）；若已存在比 since_seq 更新的批注变更则立即返回，否则在超时前即时唤醒返回最新批注列表",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "since_seq": { "type": "integer", "description": "可选：上次收到的 event_seq；默认取调用时刻的当前序列号，传 0 可立即检查已有批注变更" },
+                        "status": { "type": "string", "enum": ["open", "resolved", "all"], "default": "open" },
+                        "timeout_sec": { "type": "integer", "minimum": 1, "maximum": 55, "default": 25, "description": "最长等待秒数（自动限制在 1..=55 秒）" }
+                    }
+                }
             },
             {
                 "name": "resolve_annotation",
@@ -1374,7 +1660,40 @@ fn mcp_tools_list() -> Value {
             {"name":"select_tab", "description":"切换到指定工作台标签并等待界面确认", "inputSchema":{"type":"object","properties":{"window":{"type":"string"},"tab_id":{"type":"string"}},"required":["window","tab_id"]}},
             {"name":"close_tab", "description":"关闭指定标签并等待保存和界面确认；不会自动放弃未保存文档", "inputSchema":{"type":"object","properties":{"window":{"type":"string"},"tab_id":{"type":"string"}},"required":["window","tab_id"]}}
         ]
-    })
+    });
+    if let Some(arr) = out.get_mut("tools").and_then(Value::as_array_mut) {
+        arr.extend(lark_extended_mcp_tools());
+    }
+    out
+}
+
+fn lark_extended_mcp_tools() -> Vec<Value> {
+    vec![
+        json!({"name":"lark_update_doc", "description":"通过 lark-cli docs +update 定向更新飞书云文档（str_replace/block_delete/block_insert_after/block_copy_insert_after/block_replace/block_move_after/overwrite/append）", "inputSchema":{"type":"object","properties":{"doc":{"type":"string"},"command":{"type":"string"},"doc_format":{"type":"string"},"content":{"type":"string"},"pattern":{"type":"string"},"block_id":{"type":"string"},"start_block_id":{"type":"string"},"end_block_id":{"type":"string"},"src_block_ids":{"type":"array","items":{"type":"string"}},"revision_id":{"type":"integer"},"dry_run":{"type":"boolean"}},"required":["doc","command"]}}),
+        json!({"name":"lark_history_revert_status", "description":"查询飞书云文档历史回滚异步任务状态", "inputSchema":{"type":"object","properties":{"url":{"type":"string"},"task_id":{"type":"string"}},"required":["url","task_id"]}}),
+        json!({"name":"lark_insert_media", "description":"在飞书云文档末尾插入本地图片或附件（docs +media-insert）", "inputSchema":{"type":"object","properties":{"doc":{"type":"string"},"file":{"type":"string"},"media_type":{"type":"string"},"align":{"type":"string"},"caption":{"type":"string"},"file_view":{"type":"string"},"width":{"type":"integer"},"height":{"type":"integer"},"dry_run":{"type":"boolean"}},"required":["doc","file"]}}),
+        json!({"name":"lark_upload_media", "description":"上传本地图片或附件到飞书云文档块（docs +media-upload）", "inputSchema":{"type":"object","properties":{"doc_id":{"type":"string"},"parent_node":{"type":"string"},"parent_type":{"type":"string"},"file":{"type":"string"},"dry_run":{"type":"boolean"}},"required":["doc_id","parent_node","parent_type","file"]}}),
+        json!({"name":"lark_preview_media", "description":"预览并下载飞书文档媒体或评论图片（docs +media-preview）", "inputSchema":{"type":"object","properties":{"token":{"type":"string"},"output":{"type":"string"},"overwrite":{"type":"boolean"}},"required":["token","output"]}}),
+        json!({"name":"lark_download_media", "description":"下载飞书文档媒体或白板缩略图（docs +media-download）", "inputSchema":{"type":"object","properties":{"token":{"type":"string"},"output":{"type":"string"},"media_type":{"type":"string"},"overwrite":{"type":"boolean"}},"required":["token","output"]}}),
+        json!({"name":"lark_download_cover", "description":"下载飞书云文档封面图（docs +resource-download --type cover）", "inputSchema":{"type":"object","properties":{"url":{"type":"string"},"output":{"type":"string"},"overwrite":{"type":"boolean"}},"required":["url","output"]}}),
+        json!({"name":"lark_script", "description":"执行飞书文档草稿校验/统计或初始化工作区（docs +script）", "inputSchema":{"type":"object","properties":{"command":{"type":"string"},"content":{"type":"string"},"doc":{"type":"string"},"presentation_decision":{"type":"string"},"dry_run":{"type":"boolean"}},"required":["command"]}}),
+        json!({"name":"lark_update_whiteboard", "description":"更新飞书云文档内已有画板（docs +whiteboard-update）", "inputSchema":{"type":"object","properties":{"whiteboard_token":{"type":"string"},"input_format":{"type":"string"},"source":{"type":"string"},"overwrite":{"type":"boolean"},"idempotent_token":{"type":"string"},"dry_run":{"type":"boolean"}},"required":["whiteboard_token","input_format","source"]}}),
+        json!({"name":"lark_copy_file", "description":"复制飞书云文档/文件副本（drive +copy）", "inputSchema":{"type":"object","properties":{"token_or_url":{"type":"string"},"doc_type":{"type":"string"},"folder_token":{"type":"string"},"name":{"type":"string"},"dry_run":{"type":"boolean"}},"required":["token_or_url"]}}),
+        json!({"name":"lark_copy_drive_file_raw", "description":"调用原生 API 复制飞书云盘文件副本（drive files copy）", "inputSchema":{"type":"object","properties":{"file_token":{"type":"string"},"folder_token":{"type":"string"},"name":{"type":"string"},"target_type":{"type":"string"}},"required":["file_token"]}}),
+        json!({"name":"lark_update_title", "description":"重命名飞书文件/文件夹/在线文档/Wiki 节点（drive +update-title）", "inputSchema":{"type":"object","properties":{"token_or_url":{"type":"string"},"doc_type":{"type":"string"},"title":{"type":"string"},"on_extension_mismatch":{"type":"string"},"dry_run":{"type":"boolean"}},"required":["token_or_url","title"]}}),
+        json!({"name":"lark_list_comments", "description":"查询飞书云文档独立评论列表（drive +list-comments）", "inputSchema":{"type":"object","properties":{"token_or_url":{"type":"string"},"doc_type":{"type":"string"},"comment_scope":{"type":"string"},"solved_status":{"type":"string"},"page_size":{"type":"integer"},"page_token":{"type":"string"},"need_reaction":{"type":"boolean"},"need_relation":{"type":"boolean"}},"required":["token_or_url"]}}),
+        json!({"name":"lark_add_comment", "description":"向飞书云文档添加全文或块级评论（drive +add-comment）", "inputSchema":{"type":"object","properties":{"doc":{"type":"string"},"doc_type":{"type":"string"},"block_id":{"type":"string"},"full_comment":{"type":"boolean"},"elements":{"type":"array"},"dry_run":{"type":"boolean"}},"required":["doc","elements"]}}),
+        json!({"name":"lark_add_reply", "description":"回复飞书云文档评论（drive +add-reply）", "inputSchema":{"type":"object","properties":{"token_or_url":{"type":"string"},"doc_type":{"type":"string"},"comment_id":{"type":"string"},"elements":{"type":"array"},"dry_run":{"type":"boolean"}},"required":["token_or_url","comment_id","elements"]}}),
+        json!({"name":"lark_resolve_comment", "description":"将飞书云文档评论标记为已解决（drive +resolve-comment）", "inputSchema":{"type":"object","properties":{"target":{"type":"string"},"doc_type":{"type":"string"},"comment_id":{"type":"string"}},"required":["target","comment_id"]}}),
+        json!({"name":"lark_restore_comment", "description":"重新打开已解决的飞书云文档评论（drive +restore-comment）", "inputSchema":{"type":"object","properties":{"target":{"type":"string"},"doc_type":{"type":"string"},"comment_id":{"type":"string"}},"required":["target","comment_id"]}}),
+        json!({"name":"lark_update_reply", "description":"更新飞书云文档评论回复内容（drive +update-reply）", "inputSchema":{"type":"object","properties":{"token_or_url":{"type":"string"},"doc_type":{"type":"string"},"comment_id":{"type":"string"},"reply_id":{"type":"string"},"elements":{"type":"array"},"dry_run":{"type":"boolean"}},"required":["token_or_url","comment_id","reply_id","elements"]}}),
+        json!({"name":"lark_react_reply", "description":"为飞书云文档评论回复添加/移除表情回应（drive +react-reply）", "inputSchema":{"type":"object","properties":{"token_or_url":{"type":"string"},"doc_type":{"type":"string"},"reply_id":{"type":"string"},"action":{"type":"string"},"emoji":{"type":"string"},"dry_run":{"type":"boolean"}},"required":["token_or_url","reply_id","action","emoji"]}}),
+        json!({"name":"lark_get_permission_setting", "description":"获取飞书文档公开访问、分享、安全与评论权限设置", "inputSchema":{"type":"object","properties":{"target":{"type":"string"},"doc_type":{"type":"string"}},"required":["target"]}}),
+        json!({"name":"lark_list_drive_files", "description":"列出飞书云盘根目录或指定文件夹下的文档链接与子文件夹（drive files list）", "inputSchema":{"type":"object","properties":{"folder_token":{"type":"string"},"page_size":{"type":"integer"},"page_token":{"type":"string"},"order_by":{"type":"string"},"direction":{"type":"string"}}}}),
+        json!({"name":"lark_list_wiki_spaces", "description":"列出可访问的飞书知识空间（wiki +space-list）", "inputSchema":{"type":"object","properties":{"page_size":{"type":"integer"},"page_token":{"type":"string"},"page_all":{"type":"boolean"}}}}),
+        json!({"name":"lark_list_wiki_nodes", "description":"列出飞书知识空间或父节点下的子节点（wiki +node-list）", "inputSchema":{"type":"object","properties":{"space_id":{"type":"string"},"parent_node_token":{"type":"string"},"page_size":{"type":"integer"},"page_token":{"type":"string"},"page_all":{"type":"boolean"}},"required":["space_id"]}}),
+        json!({"name":"lark_get_wiki_node", "description":"获取飞书知识库节点详情（wiki +node-get）", "inputSchema":{"type":"object","properties":{"node_token":{"type":"string"},"space_id":{"type":"string"}},"required":["node_token"]}}),
+    ]
 }
 
 fn execute_mcp_tool(state: &ApiAppState, name: &str, args: Value) -> Result<Value, DocError> {
@@ -1469,6 +1788,125 @@ fn execute_mcp_tool(state: &ApiAppState, name: &str, args: Value) -> Result<Valu
                 Err(error) => Ok(json!({"result": result, "local_import_error": error.to_string()})),
             }
         }
+        "lark_update_doc" => {
+            let req: LarkUpdateRequest = serde_json::from_value(args)?;
+            Ok(update_lark_doc(&req)?)
+        }
+        "lark_history_revert_status" => {
+            let url = args.get("url").and_then(Value::as_str).ok_or_else(|| DocError::Render("缺少 url".into()))?;
+            let task_id = args.get("task_id").and_then(Value::as_str).ok_or_else(|| DocError::Render("缺少 task_id".into()))?;
+            Ok(serde_json::to_value(get_lark_history_revert_status(url, task_id)?)?)
+        }
+        "lark_insert_media" => {
+            let req: LarkMediaInsertRequest = serde_json::from_value(args)?;
+            Ok(insert_lark_media(&req)?)
+        }
+        "lark_upload_media" => {
+            let req: LarkMediaUploadRequest = serde_json::from_value(args)?;
+            Ok(upload_lark_media(&req)?)
+        }
+        "lark_preview_media" => {
+            let token = args.get("token").and_then(Value::as_str).ok_or_else(|| DocError::Render("缺少 token".into()))?;
+            let output = args.get("output").and_then(Value::as_str).ok_or_else(|| DocError::Render("缺少 output".into()))?;
+            let overwrite = args.get("overwrite").and_then(Value::as_bool).unwrap_or(false);
+            Ok(preview_lark_media(token, Path::new(output), overwrite)?)
+        }
+        "lark_download_media" => {
+            let token = args.get("token").and_then(Value::as_str).ok_or_else(|| DocError::Render("缺少 token".into()))?;
+            let output = args.get("output").and_then(Value::as_str).ok_or_else(|| DocError::Render("缺少 output".into()))?;
+            let media_type = args.get("media_type").and_then(Value::as_str).unwrap_or("media");
+            let overwrite = args.get("overwrite").and_then(Value::as_bool).unwrap_or(false);
+            Ok(download_lark_media(token, Path::new(output), media_type, overwrite)?)
+        }
+        "lark_download_cover" => {
+            let url = args.get("url").and_then(Value::as_str).ok_or_else(|| DocError::Render("缺少 url".into()))?;
+            let output = args.get("output").and_then(Value::as_str).ok_or_else(|| DocError::Render("缺少 output".into()))?;
+            let overwrite = args.get("overwrite").and_then(Value::as_bool).unwrap_or(false);
+            Ok(download_lark_cover(url, Path::new(output), overwrite)?)
+        }
+        "lark_script" => {
+            let req: LarkScriptRequest = serde_json::from_value(args)?;
+            Ok(validate_lark_draft_script(&req)?)
+        }
+        "lark_update_whiteboard" => {
+            let req: LarkWhiteboardUpdateRequest = serde_json::from_value(args)?;
+            Ok(update_lark_whiteboard(&req)?)
+        }
+        "lark_copy_file" => {
+            let req: LarkCopyRequest = serde_json::from_value(args)?;
+            Ok(serde_json::to_value(copy_lark_file(&req)?)?)
+        }
+        "lark_copy_drive_file_raw" => {
+            let file_token = args.get("file_token").and_then(Value::as_str).ok_or_else(|| DocError::Render("缺少 file_token".into()))?;
+            let folder_token = args.get("folder_token").and_then(Value::as_str);
+            let name = args.get("name").and_then(Value::as_str);
+            let target_type = args.get("target_type").and_then(Value::as_str);
+            Ok(serde_json::to_value(copy_lark_drive_file_raw(file_token, folder_token, name, target_type)?)?)
+        }
+        "lark_update_title" => {
+            let req: LarkUpdateTitleRequest = serde_json::from_value(args)?;
+            Ok(update_lark_title(&req)?)
+        }
+        "lark_list_comments" => {
+            let req: LarkListCommentsRequest = serde_json::from_value(args)?;
+            Ok(serde_json::to_value(list_lark_comments(&req)?)?)
+        }
+        "lark_add_comment" => {
+            let req: LarkAddCommentRequest = serde_json::from_value(args)?;
+            Ok(add_lark_comment(&req)?)
+        }
+        "lark_add_reply" => {
+            let req: LarkAddReplyRequest = serde_json::from_value(args)?;
+            Ok(add_lark_reply(&req)?)
+        }
+        "lark_resolve_comment" => {
+            let target = args.get("target").and_then(Value::as_str).ok_or_else(|| DocError::Render("缺少 target".into()))?;
+            let doc_type = args.get("doc_type").and_then(Value::as_str);
+            let comment_id = args.get("comment_id").and_then(Value::as_str).ok_or_else(|| DocError::Render("缺少 comment_id".into()))?;
+            Ok(resolve_lark_comment(target, doc_type, comment_id)?)
+        }
+        "lark_restore_comment" => {
+            let target = args.get("target").and_then(Value::as_str).ok_or_else(|| DocError::Render("缺少 target".into()))?;
+            let doc_type = args.get("doc_type").and_then(Value::as_str);
+            let comment_id = args.get("comment_id").and_then(Value::as_str).ok_or_else(|| DocError::Render("缺少 comment_id".into()))?;
+            Ok(restore_lark_comment(target, doc_type, comment_id)?)
+        }
+        "lark_update_reply" => {
+            let req: LarkUpdateReplyRequest = serde_json::from_value(args)?;
+            Ok(update_lark_reply(&req)?)
+        }
+        "lark_react_reply" => {
+            let req: LarkReactReplyRequest = serde_json::from_value(args)?;
+            Ok(react_lark_reply(&req)?)
+        }
+        "lark_get_permission_setting" => {
+            let target = args.get("target").and_then(Value::as_str).ok_or_else(|| DocError::Render("缺少 target".into()))?;
+            let doc_type = args.get("doc_type").and_then(Value::as_str);
+            Ok(get_lark_permission_setting(target, doc_type)?)
+        }
+        "lark_list_drive_files" => {
+            let folder_token = args.get("folder_token").and_then(Value::as_str);
+            let page_size = args.get("page_size").and_then(Value::as_u64).unwrap_or(50) as u32;
+            let page_token = args.get("page_token").and_then(Value::as_str);
+            let order_by = args.get("order_by").and_then(Value::as_str);
+            let direction = args.get("direction").and_then(Value::as_str);
+            Ok(serde_json::to_value(list_lark_drive_files(folder_token, page_size, page_token, order_by, direction)?)?)
+        }
+        "lark_list_wiki_spaces" => {
+            let page_size = args.get("page_size").and_then(Value::as_u64).unwrap_or(20) as u32;
+            let page_token = args.get("page_token").and_then(Value::as_str);
+            let page_all = args.get("page_all").and_then(Value::as_bool).unwrap_or(false);
+            Ok(serde_json::to_value(list_lark_wiki_spaces(page_size, page_token, page_all)?)?)
+        }
+        "lark_list_wiki_nodes" => {
+            let req: LarkWikiNodeListRequest = serde_json::from_value(args)?;
+            Ok(serde_json::to_value(list_lark_wiki_nodes(&req)?)?)
+        }
+        "lark_get_wiki_node" => {
+            let node_token = args.get("node_token").and_then(Value::as_str).ok_or_else(|| DocError::Render("缺少 node_token".into()))?;
+            let space_id = args.get("space_id").and_then(Value::as_str);
+            Ok(serde_json::to_value(get_lark_wiki_node(node_token, space_id)?)?)
+        }
         "preview_document" => {
             let snap = state.store.snapshot();
             let html = render_html(&snap.doc, &HtmlRenderOptions { mode: HtmlMode::Standalone, embed_images: true,
@@ -1481,7 +1919,7 @@ fn execute_mcp_tool(state: &ApiAppState, name: &str, args: Value) -> Result<Valu
                 None => "all",
                 Some(value) => value.as_str().ok_or_else(|| DocError::validation(vec![doc_core::ValidationIssue::new("status", "status 必须是字符串")]))?,
             };
-            annotations_response(&state.store.snapshot().doc, status)
+            annotations_response(&state.store, &state.store.snapshot().doc, status)
         }
         "resolve_annotation" | "delete_annotation" => {
             let annotation_id = args.get("annotation_id").and_then(Value::as_str)
@@ -1572,6 +2010,79 @@ fn execute_mcp_tool(state: &ApiAppState, name: &str, args: Value) -> Result<Valu
     }
 }
 
+async fn wait_for_annotation_updates(store: &DocumentStore, args: Value) -> Result<Value, DocError> {
+    let status = match args.get("status") {
+        None => "open",
+        Some(value) => value.as_str().ok_or_else(|| DocError::validation(vec![
+            doc_core::ValidationIssue::new("status", "status 必须是字符串"),
+        ]))?,
+    };
+    // 提前校验 status，避免等到超时才报错。
+    let _ = filter_annotations(&store.snapshot().doc, status)?;
+
+    let since_seq = match args.get("since_seq") {
+        None => store.current_event_seq(),
+        Some(value) => value.as_u64().ok_or_else(|| DocError::validation(vec![
+            doc_core::ValidationIssue::new("since_seq", "since_seq 必须是非负整数"),
+        ]))?,
+    };
+    let timeout_sec = match args.get("timeout_sec") {
+        None => 25u64,
+        Some(value) => value.as_u64().ok_or_else(|| DocError::validation(vec![
+            doc_core::ValidationIssue::new("timeout_sec", "timeout_sec 必须是非负整数"),
+        ]))?,
+    }
+    .clamp(1, 55);
+
+    let build_reply = |changed: bool| -> Result<Value, DocError> {
+        let doc = store.snapshot().doc;
+        let annotations = filter_annotations(&doc, status)?;
+        Ok(json!({
+            "changed": changed,
+            "event_seq": store.current_event_seq(),
+            "rev": doc.rev,
+            "count": annotations.len(),
+            "open_count": count_open_annotations(&doc),
+            "annotations": annotations
+        }))
+    };
+
+    // 先订阅再检查状态，彻底避免丢失唤醒。
+    let mut rx = store.subscribe_events();
+    if store.last_annotation_seq() > since_seq {
+        return build_reply(true);
+    }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_sec);
+    loop {
+        match tokio::time::timeout_at(deadline, rx.recv()).await {
+            Ok(Ok(event)) => {
+                if event.kind == StoreEventKind::AnnotationChanged && event.seq > since_seq {
+                    return build_reply(true);
+                }
+            }
+            Ok(Err(broadcast::error::RecvError::Lagged(_))) => {
+                if store.last_annotation_seq() > since_seq {
+                    return build_reply(true);
+                }
+            }
+            Ok(Err(broadcast::error::RecvError::Closed)) => {
+                return build_reply(store.last_annotation_seq() > since_seq);
+            }
+            Err(_) => {
+                return build_reply(store.last_annotation_seq() > since_seq);
+            }
+        }
+    }
+}
+
+async fn execute_mcp_tool_async(state: &ApiAppState, name: &str, args: Value) -> Result<Value, DocError> {
+    if name == "wait_for_annotation_updates" {
+        return wait_for_annotation_updates(&state.store, args).await;
+    }
+    execute_mcp_tool(state, name, args)
+}
+
 async fn mcp_handler(State(state): State<ApiAppState>, Json(req): Json<McpRequest>) -> Response {
     let Some(id) = req.id else {
         // Notification（如 notifications/initialized）无 id
@@ -1599,7 +2110,7 @@ async fn mcp_handler(State(state): State<ApiAppState>, Json(req): Json<McpReques
                 .cloned()
                 .unwrap_or_else(|| json!({}));
 
-            match execute_mcp_tool(&state, name, args) {
+            match execute_mcp_tool_async(&state, name, args).await {
                 Ok(val) => {
                     let text = serde_json::to_string_pretty(&val).unwrap_or_default();
                     mcp_ok(
@@ -1625,7 +2136,7 @@ async fn mcp_handler(State(state): State<ApiAppState>, Json(req): Json<McpReques
 }
 
 async fn agent_tool_handler(State(state): State<ApiAppState>, AxumPath(name): AxumPath<String>, Json(args): Json<Value>) -> Response {
-    match execute_mcp_tool(&state, &name, args) {
+    match execute_mcp_tool_async(&state, &name, args).await {
         Ok(value) => Json(value).into_response(),
         Err(error) => error_response(error),
     }
@@ -1659,6 +2170,7 @@ pub fn build_router_with_plugins(
         .route("/api/doc", get(get_doc_handler).put(replace_doc_handler))
         .route("/api/doc/outline", get(get_outline_handler))
         .route("/api/doc/annotations", get(get_annotations_handler))
+        .route("/api/events", get(sse_events_handler))
         .route("/api/doc/history", get(history_handler))
         .route("/api/doc/history/{rev}/diff", get(history_diff_handler))
         .route("/api/doc/patch", post(patch_doc_handler))
@@ -2392,5 +2904,348 @@ mod tests {
             annotation_id: "locked-ann".into(),
         }], "test").unwrap();
         assert!(deleted.doc.annotations.is_empty());
+    }
+
+    async fn read_next_sse_event(
+        reader: &mut tokio::io::BufReader<tokio::io::ReadHalf<tokio::net::TcpStream>>,
+    ) -> (String, String, Value) {
+        use tokio::io::AsyncBufReadExt;
+        let mut event_name = String::new();
+        let mut event_id = String::new();
+        let mut data = String::new();
+        loop {
+            let mut line = String::new();
+            let n = tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
+                .await
+                .expect("timed out waiting for SSE line")
+                .expect("failed reading SSE line");
+            assert!(n > 0, "SSE stream closed unexpectedly");
+            let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+            if trimmed.is_empty() {
+                if !data.is_empty() {
+                    let parsed: Value = serde_json::from_str(&data).expect("SSE data must be valid JSON");
+                    return (event_name, event_id, parsed);
+                }
+                continue;
+            }
+            if trimmed.starts_with(':') {
+                continue;
+            }
+            if let Some(rest) = trimmed.strip_prefix("event:") {
+                event_name = rest.trim().to_string();
+            } else if let Some(rest) = trimmed.strip_prefix("id:") {
+                event_id = rest.trim().to_string();
+            } else if let Some(rest) = trimmed.strip_prefix("data:") {
+                if !data.is_empty() {
+                    data.push('\n');
+                }
+                data.push_str(rest.trim());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn sse_requires_auth_and_rejects_browser_origin() {
+        let store = make_store();
+        let app = build_router(store.clone(), PathBuf::from("."));
+
+        let no_auth = app
+            .clone()
+            .oneshot(Request::get("/api/events").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(no_auth.status(), StatusCode::UNAUTHORIZED);
+
+        let bad_auth = app
+            .clone()
+            .oneshot(
+                Request::get("/api/events")
+                    .header("authorization", "Bearer invalid")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_auth.status(), StatusCode::UNAUTHORIZED);
+
+        let browser = app
+            .oneshot(
+                Request::get("/api/events")
+                    .header("authorization", format!("Bearer {}", store.api_token()))
+                    .header("origin", "https://example.com")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(browser.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sse_streams_snapshot_annotation_changes_and_resolve_events() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        let store = make_store();
+        let token = store.api_token().to_owned();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = spawn_with_listener(listener, store.clone(), PathBuf::from("."));
+
+        let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (read_half, mut write_half) = tokio::io::split(stream);
+        write_half
+            .write_all(
+                format!(
+                    "GET /api/events HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nAccept: text/event-stream\r\nConnection: keep-alive\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+
+        let mut reader = tokio::io::BufReader::new(read_half);
+        let mut status_line = String::new();
+        reader.read_line(&mut status_line).await.unwrap();
+        assert!(status_line.starts_with("HTTP/1.1 200"), "unexpected status: {status_line}");
+        let mut has_event_stream = false;
+        loop {
+            let mut header_line = String::new();
+            reader.read_line(&mut header_line).await.unwrap();
+            if header_line == "\r\n" || header_line.is_empty() {
+                break;
+            }
+            if header_line.to_ascii_lowercase().contains("text/event-stream") {
+                has_event_stream = true;
+            }
+        }
+        assert!(has_event_stream, "expected Content-Type: text/event-stream");
+
+        let (name0, id0, ev0) = read_next_sse_event(&mut reader).await;
+        assert_eq!(name0, "snapshot");
+        assert_eq!(id0, "0");
+        assert_eq!(ev0["kind"], "snapshot");
+        assert_eq!(ev0["seq"], 0);
+        assert_eq!(ev0["annotation_count"], 0);
+        assert_eq!(ev0["open_annotation_count"], 0);
+
+        store
+            .apply_agent_patch(
+                Some(1),
+                vec![DocPatchOp::AddAnnotation {
+                    annotation: test_annotation("sse-a1", "b1"),
+                }],
+                "ui-test",
+            )
+            .unwrap();
+        let (name1, id1, ev1) = read_next_sse_event(&mut reader).await;
+        assert_eq!(name1, "annotation_changed");
+        assert_eq!(id1, "1");
+        assert_eq!(ev1["kind"], "annotation_changed");
+        assert_eq!(ev1["rev"], 2);
+        assert_eq!(ev1["annotation_count"], 1);
+        assert_eq!(ev1["open_annotation_count"], 1);
+
+        store
+            .apply_agent_patch(
+                Some(2),
+                vec![DocPatchOp::AppendBlock {
+                    block: Block::new("b_extra", BlockKind::Divider),
+                }],
+                "agent-test",
+            )
+            .unwrap();
+        let (name2, id2, ev2) = read_next_sse_event(&mut reader).await;
+        assert_eq!(name2, "doc_updated");
+        assert_eq!(id2, "2");
+        assert_eq!(ev2["rev"], 3);
+        assert_eq!(ev2["annotation_count"], 1);
+        assert_eq!(ev2["open_annotation_count"], 1);
+
+        store
+            .apply_agent_patch(
+                Some(3),
+                vec![DocPatchOp::ResolveAnnotation {
+                    annotation_id: "sse-a1".into(),
+                    resolution: Some("已根据批注修改".into()),
+                }],
+                "agent-mcp",
+            )
+            .unwrap();
+        let (name3, id3, ev3) = read_next_sse_event(&mut reader).await;
+        assert_eq!(name3, "annotation_changed");
+        assert_eq!(id3, "3");
+        assert_eq!(ev3["rev"], 4);
+        assert_eq!(ev3["annotation_count"], 1);
+        assert_eq!(ev3["open_annotation_count"], 0);
+
+        drop(reader);
+        drop(write_half);
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn wait_for_annotation_updates_immediate_wakeup_and_timeout() {
+        let store = make_store();
+        let auth = format!("Bearer {}", store.api_token());
+        let app = build_router(store.clone(), PathBuf::from("."));
+
+        // 工具清单包含 wait_for_annotation_updates
+        let tools_res = app
+            .clone()
+            .oneshot(
+                Request::get("/api/tools")
+                    .header("authorization", &auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(tools_res.status(), StatusCode::OK);
+        let tools = response_json(tools_res).await;
+        assert!(tools["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == "wait_for_annotation_updates"));
+
+        // list_annotations 返回 event_seq 与 open_count
+        let list_res = app
+            .clone()
+            .oneshot(
+                Request::post("/api/tools/list_annotations")
+                    .header("authorization", &auth)
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({"status":"open"}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let listed = response_json(list_res).await;
+        assert_eq!(listed["event_seq"], 0);
+        assert_eq!(listed["open_count"], 0);
+
+        // 1. 无变更时超时返回 changed: false
+        let timeout_res = app
+            .clone()
+            .oneshot(
+                Request::post("/api/tools/wait_for_annotation_updates")
+                    .header("authorization", &auth)
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({"since_seq":0, "timeout_sec":1}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(timeout_res.status(), StatusCode::OK);
+        let timeout_body = response_json(timeout_res).await;
+        assert_eq!(timeout_body["changed"], false);
+        assert_eq!(timeout_body["event_seq"], 0);
+        assert_eq!(timeout_body["open_count"], 0);
+
+        // 2. 等待期间：纯文档变更不唤醒，随后新增批注立即唤醒
+        let writer = store.clone();
+        let trigger = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            writer
+                .apply_agent_patch(
+                    Some(1),
+                    vec![DocPatchOp::AppendBlock {
+                        block: Block::new("b_doc_only", BlockKind::Divider),
+                    }],
+                    "ui",
+                )
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            writer
+                .apply_agent_patch(
+                    Some(2),
+                    vec![DocPatchOp::AddAnnotation {
+                        annotation: test_annotation("w-a1", "b1"),
+                    }],
+                    "ui",
+                )
+                .unwrap();
+        });
+        let wakeup_res = app
+            .clone()
+            .oneshot(
+                Request::post("/mcp")
+                    .header("authorization", &auth)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": "wait-1",
+                            "method": "tools/call",
+                            "params": {
+                                "name": "wait_for_annotation_updates",
+                                "arguments": {"since_seq": 0, "status": "open", "timeout_sec": 5}
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        trigger.await.unwrap();
+        assert_eq!(wakeup_res.status(), StatusCode::OK);
+        let wakeup_rpc = response_json(wakeup_res).await;
+        let wakeup_body: Value =
+            serde_json::from_str(wakeup_rpc["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(wakeup_body["changed"], true);
+        assert_eq!(wakeup_body["event_seq"], 2);
+        assert_eq!(wakeup_body["count"], 1);
+        assert_eq!(wakeup_body["open_count"], 1);
+
+        // 3. 已存在比 since_seq 新的批注变更时立即返回
+        let immediate_start = std::time::Instant::now();
+        let immediate_res = app
+            .clone()
+            .oneshot(
+                Request::post("/api/tools/wait_for_annotation_updates")
+                    .header("authorization", &auth)
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({"since_seq":1, "timeout_sec":5}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(immediate_start.elapsed() < Duration::from_millis(500));
+        let immediate_body = response_json(immediate_res).await;
+        assert_eq!(immediate_body["changed"], true);
+        assert_eq!(immediate_body["event_seq"], 2);
+
+        // 4. resolve_annotation 后，等待 since_seq=2 立即返回更新后的 open_count=0
+        let resolve_res = app
+            .clone()
+            .oneshot(
+                Request::post("/api/tools/resolve_annotation")
+                    .header("authorization", &auth)
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({"annotation_id":"w-a1", "resolution":"已完成", "base_rev":3}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resolve_res.status(), StatusCode::OK);
+
+        let after_resolve = app
+            .oneshot(
+                Request::post("/api/tools/wait_for_annotation_updates")
+                    .header("authorization", &auth)
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({"since_seq":2, "status":"all", "timeout_sec":5}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let after_body = response_json(after_resolve).await;
+        assert_eq!(after_body["changed"], true);
+        assert_eq!(after_body["event_seq"], 3);
+        assert_eq!(after_body["open_count"], 0);
+        assert_eq!(after_body["count"], 1);
+        assert_eq!(after_body["annotations"][0]["status"], "resolved");
     }
 }

@@ -26,7 +26,22 @@
 
 MCP 客户端使用 `tools/list` 查询工具；REST 客户端可使用 `GET /api/tools` 查询同一份清单，再用 `POST /api/tools/{工具名}` 提交 JSON 参数。已有 `/api/doc` 等 REST 路由仍可使用。
 
-工具包括新建、打开、另存、模板、文档读取与修改、预览与导出、本地历史、飞书搜索/导入/同步/历史，以及工作台标签列表、切换和关闭。`save_document_as` 必须提供 `base_rev`，默认不覆盖已有文件。`select_tab` 和 `close_tab` 等待界面确认；存在未保存的未命名文档时不会替用户放弃内容。当前不能通过 Agent 关闭窗口的最后一个标签。
+工具包括新建、打开、另存、模板、文档读取与修改、批注查询/监听/处理、预览与导出、本地历史、飞书搜索/导入/同步/历史，以及工作台标签列表、切换和关闭。`save_document_as` 必须提供 `base_rev`，默认不覆盖已有文件。`select_tab` 和 `close_tab` 等待界面确认；存在未保存的未命名文档时不会替用户放弃内容。当前不能通过 Agent 关闭窗口的最后一个标签。
+
+## 实时监听批注并同步修改
+
+`list_annotations` 会返回当前单调递增的事件序列号 `event_seq` 与待处理数量 `open_count`。AI 可通过以下任一通道即时感知用户在本地文档中的批注变更（新增、修改、解决或删除）：
+
+1. **MCP / REST 长等待工具 `wait_for_annotation_updates`**：
+   - 参数：`since_seq`（可选，默认调用时刻的当前 `event_seq`；首次检查传 `0`）、`status`（可选：`open` / `resolved` / `all`，默认 `open`）、`timeout_sec`（可选，默认 `25`，自动限制在 `1..=55` 秒）。
+   - 行为：若已存在比 `since_seq` 新的批注变更则立即返回；否则异步等待直至变更发生或超时，返回 `{ changed, event_seq, rev, count, open_count, annotations }`。
+   - `json2docx-mcp` 桥接程序的单次 HTTP 请求超时为 300 秒，可完整覆盖 55 秒长等待。
+2. **REST SSE 实时事件流 `GET /api/events`**：
+   - 复用同样的 `Authorization: Bearer <令牌>` 认证，并拒绝带浏览器 `Origin` 的请求；支持可选查询参数 `since_seq`。
+   - 连接建立后先推送一条 `snapshot` 事件，之后实时推送 `annotation_changed`、`doc_updated`、`tab_changed` 事件（含 `seq`、`kind`、`doc_id`、`rev`、`annotation_count`、`open_annotation_count`、`timestamp_ms`），每 15 秒发送 `: keepalive` 心跳注释。
+   - 若客户端消费过慢触发缓冲区溢出，服务端会发送 `lagged` 事件并紧随最新 `snapshot`，此时请重新拉取全量文档与批注状态。
+
+推荐闭环：先调用 `list_annotations`（或 `wait_for_annotation_updates` 传 `since_seq: 0`）获取待处理批注与当前 `rev` / `event_seq`；按批注执行 `patch_document`（携带 `base_rev`）并在同一批 `ops` 中附带 `resolve_annotation`，或单独调用 `resolve_annotation` 写入解决说明；随后用最新 `event_seq` 继续调用 `wait_for_annotation_updates` 监听下一条批注。
 
 文档结构由统一 JSON 模型决定；编辑器中某些临时文字格式（例如字体、字号、颜色和上下标）目前尚未完整进入该模型，不能认为这些格式已经具备保存、导出和 Agent 控制的完整能力。
 

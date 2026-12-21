@@ -193,6 +193,22 @@ export interface LarkSearchItem {
   url: string;
 }
 
+export interface LarkDriveFileItem {
+  token: string;
+  name: string;
+  doc_type: string;
+  url: string;
+  parent_token: string;
+  created_time: string;
+  modified_time: string;
+}
+
+export interface LarkDriveFileListResult {
+  files: LarkDriveFileItem[];
+  next_page_token?: string | null;
+  has_more: boolean;
+}
+
 export interface LarkHistoryEntry {
   history_version_id: string;
   revision_id: number;

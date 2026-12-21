@@ -872,6 +872,7 @@ dependencies = [
  "doc-docx",
  "doc-html",
  "doc-plugin",
+ "futures-core",
  "serde",
  "serde_json",
  "tokio",

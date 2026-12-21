@@ -3,7 +3,7 @@
 use base64::Engine;
 use doc_api::{
     bind_local_listener, default_plugin_host, spawn_with_listener, DocDiff, DocSnapshotSummary,
-    resolve_auth_storage_dir, DocumentStore, PairingDecision, PendingPairing, TrustedAgentInfo, WorkspaceTab,
+    DocumentStore, resolve_auth_storage_dir, write_private_json, PairingDecision, PendingPairing, TrustedAgentInfo, WorkspaceTab,
 };
 use doc_core::{
     build_structural_template, canonicalize_document, export_json, list_structural_templates as core_list_structural_templates,
@@ -13,8 +13,8 @@ use doc_core::{
 use doc_docx::{render_docx, DocxRenderOptions};
 use doc_html::{render_html, HtmlMode, HtmlRenderOptions};
 use doc_plugin::{
-    fetch_document_from_lark, fetch_document_from_lark_with_progress, list_lark_history,
-    revert_lark_history, search_lark_docs, sync_document_to_lark_with_progress, LarkHistoryEntry,
+    fetch_document_from_lark, fetch_document_from_lark_with_progress, list_lark_drive_files, list_lark_history,
+    revert_lark_history, search_lark_docs, sync_document_to_lark_with_progress, LarkDriveFileListResult, LarkHistoryEntry,
     LarkImportProgress, LarkSearchItem, LarkSyncResult, PluginDiagnostic, PluginHost, PluginMeta,
 };
 use serde::{Deserialize, Serialize};
@@ -32,7 +32,7 @@ struct PendingWindowDocs(Mutex<HashMap<String, LoadedDocPayload>>);
 struct WindowSeq(AtomicUsize);
 
 fn resolve_webview_dir() -> PathBuf {
-    let preferred = resolve_repo_root().join("target/webview-data");
+    let preferred = resolve_auth_storage_dir().join("webview-data");
     if fs::create_dir_all(&preferred).is_ok() {
         preferred
     } else {
@@ -85,18 +85,38 @@ struct RecentDocItem {
     lark_url: Option<String>,
 }
 
-const MAX_RECENT_DOCS: usize = 15;
+const MAX_RECENT_DOCS: usize = 50;
 
 fn recent_docs_file_path() -> PathBuf {
+    resolve_auth_storage_dir().join("recent-docs.json")
+}
+
+fn legacy_recent_docs_file_path() -> PathBuf {
     resolve_repo_root().join("target/recent-docs.json")
 }
 
-fn load_recent_docs_from_disk() -> Vec<RecentDocItem> {
-    let p = recent_docs_file_path();
-    let Ok(raw) = fs::read_to_string(&p) else {
+fn read_recent_items(path: &Path) -> Vec<RecentDocItem> {
+    let Ok(raw) = fs::read_to_string(path) else {
         return Vec::new();
     };
-    let items: Vec<RecentDocItem> = serde_json::from_str(&raw).unwrap_or_default();
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+fn load_recent_docs_from_disk() -> Vec<RecentDocItem> {
+    let primary = recent_docs_file_path();
+    let mut items = read_recent_items(&primary);
+    let legacy = legacy_recent_docs_file_path();
+    if items.is_empty() && legacy != primary && legacy.exists() {
+        let migrated: Vec<RecentDocItem> = read_recent_items(&legacy)
+            .into_iter()
+            .filter(|it| !it.path.trim().is_empty() && Path::new(&it.path).exists())
+            .take(MAX_RECENT_DOCS)
+            .collect();
+        if !migrated.is_empty() {
+            save_recent_docs_to_disk(&migrated);
+            items = migrated;
+        }
+    }
     items
         .into_iter()
         .filter(|it| !it.path.trim().is_empty() && Path::new(&it.path).exists())
@@ -105,11 +125,8 @@ fn load_recent_docs_from_disk() -> Vec<RecentDocItem> {
 
 fn save_recent_docs_to_disk(items: &[RecentDocItem]) {
     let p = recent_docs_file_path();
-    if let Some(parent) = p.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    if let Ok(json) = serde_json::to_string_pretty(items) {
-        let _ = fs::write(p, json);
+    if let Err(err) = write_private_json(&p, &items) {
+        eprintln!("保存最近打开文档列表失败: {err}");
     }
 }
 
@@ -483,6 +500,25 @@ fn get_agent_api_info(info: State<'_, AgentApiInfo>) -> AgentApiInfo {
 }
 
 #[tauri::command]
+fn issue_permanent_agent_config(
+    store: State<'_, DocumentStore>,
+    info: State<'_, AgentApiInfo>,
+    client_name: Option<String>,
+) -> Result<AgentApiInfo, String> {
+    let name = client_name
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("默认本地 Agent (永久)");
+    let (_, token) = store.ensure_persistent_agent_token(name)?;
+    Ok(AgentApiInfo {
+        url: info.url.clone(),
+        rest_url: info.rest_url.clone(),
+        mcp_url: info.mcp_url.clone(),
+        token,
+    })
+}
+
+#[tauri::command]
 fn list_pending_pairings(store: State<'_, DocumentStore>) -> Vec<PendingPairing> {
     store.list_pending_pairings()
 }
@@ -651,6 +687,26 @@ async fn search_lark_docs_cmd(query: String) -> Result<Vec<LarkSearchItem>, Stri
     tauri::async_runtime::spawn_blocking(move || search_lark_docs(&query).map_err(|e| e.to_string()))
         .await
         .map_err(|e| format!("飞书搜索任务失败: {e}"))?
+}
+
+#[tauri::command]
+async fn list_lark_drive_files_cmd(
+    folder_token: Option<String>,
+    page_size: Option<u32>,
+    page_token: Option<String>,
+) -> Result<LarkDriveFileListResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        list_lark_drive_files(
+            folder_token.as_deref(),
+            page_size.unwrap_or(50),
+            page_token.as_deref(),
+            Some("EditedTime"),
+            Some("DESC"),
+        )
+        .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("读取飞书云盘列表失败: {e}"))?
 }
 
 #[tauri::command]
@@ -903,6 +959,12 @@ fn read_local_image_data_uri(path: String, base_path: Option<String>) -> Result<
 }
 
 fn log_fatal(msg: &str) {
+    let primary = resolve_auth_storage_dir().join("desktop-error.log");
+    if let Some(parent) = primary.parent() {
+        if fs::create_dir_all(parent).is_ok() && fs::write(&primary, msg).is_ok() {
+            return;
+        }
+    }
     let log_path = resolve_repo_root().join("target/desktop-error.log");
     let _ = fs::create_dir_all(log_path.parent().unwrap_or_else(|| Path::new(".")));
     let _ = fs::write(&log_path, msg);
@@ -941,7 +1003,12 @@ fn main() {
                 .center()
                 .visible(true)
                 .data_directory(wv_dir)
-                .build()?;
+                .build()
+                .map_err(|e| {
+                    let msg = format!("创建主窗口 WebView2 失败: {e}");
+                    log_fatal(&msg);
+                    e
+                })?;
 
             // 注册人机同步回调：Agent 写入后实时推送事件给前端
             let app_handle = app.handle().clone();
@@ -967,9 +1034,19 @@ fn main() {
             }));
 
             // 启动嵌入式本地 HTTP + MCP 服务
-            let (listener, port) = tauri::async_runtime::block_on(bind_local_listener(17890))?;
+            let (listener, port) = tauri::async_runtime::block_on(bind_local_listener(17890))
+                .map_err(|e| {
+                    let msg = format!("绑定本地 Agent 端口失败: {e}");
+                    log_fatal(&msg);
+                    e
+                })?;
             let url = format!("http://127.0.0.1:{port}");
-            store.write_runtime_info(port, &url, std::process::id())?;
+            store.write_runtime_info(port, &url, std::process::id())
+                .map_err(|e| {
+                    let msg = format!("写入 Agent 运行信息 (runtime.json) 失败: {e}");
+                    log_fatal(&msg);
+                    e
+                })?;
             let base_dir = resolve_repo_root();
             let store_for_srv = store.clone();
             tauri::async_runtime::spawn(async move {
@@ -1001,6 +1078,7 @@ fn main() {
             open_json_dialog,
             save_doc_to_file,
             get_agent_api_info,
+            issue_permanent_agent_config,
             list_pending_pairings,
             decide_pairing,
             list_trusted_agents,
@@ -1015,6 +1093,7 @@ fn main() {
             sync_to_lark,
             import_from_lark,
             search_lark_docs_cmd,
+            list_lark_drive_files_cmd,
             list_lark_history_cmd,
             revert_lark_history_cmd,
             render_preview_html,
