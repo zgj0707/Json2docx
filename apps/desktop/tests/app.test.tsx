@@ -138,14 +138,14 @@ test("pairing card and agent manager handle decisions, events, and revocation", 
   expect(within(card).getByText("测试 Agent")).toBeTruthy();
   expect(within(card).getByRole("button", { name: "拒绝" })).toBeTruthy();
   expect(within(card).getByRole("button", { name: "仅本次允许" })).toBeTruthy();
-  fireEvent.click(within(card).getByRole("button", { name: "信任并记住" }));
+  fireEvent.click(within(card).getByRole("button", { name: "信任并记住（永久）" }));
   await waitFor(() => expect(screen.queryByRole("dialog", { name: "Agent 连接请求" })).toBeNull());
   expect(vi.mocked(invoke)).toHaveBeenCalledWith("decide_pairing", { pairId: "pair-1", decision: "trust" });
 
   await screen.findByRole("button", { name: "Agent 配置" });
   fireEvent.click(screen.getByRole("button", { name: "管理 Agent" }));
   const manager = screen.getByRole("dialog", { name: "Agent 连接管理" });
-  expect(within(manager).getByRole("button", { name: "复制 Agent 连接配置" })).toBeTruthy();
+  expect(within(manager).getByRole("button", { name: "复制永久 Agent 连接配置" })).toBeTruthy();
   expect(within(manager).getByText("测试 Agent")).toBeTruthy();
   expect(within(manager).getByText("已信任")).toBeTruthy();
   fireEvent.click(within(manager).getByRole("button", { name: "撤销 测试 Agent" }));
@@ -601,4 +601,240 @@ test("rendered workspace and dock contain no middle dot", async () => {
   expect(document.body.textContent).not.toContain("·");
   fireEvent.click(screen.getByRole("tab", { name: "预览" }));
   expect(document.body.textContent).not.toContain("·");
+});
+
+test("format painter waits for mouseup, supports inline+paragraph styles, double-click lock, and Escape cancel", async () => {
+  const painterDoc = {
+    ...initialDoc,
+    blocks: [
+      {
+        id: "src-h",
+        type: "heading",
+        level: 2,
+        inlines: [
+          {
+            type: "text",
+            text: "源标题",
+            marks: [{ type: "bold" }, { type: "italic" }, { type: "link", href: "https://example.com", title: "示例" }],
+          },
+        ],
+      },
+      {
+        id: "src-code",
+        type: "paragraph",
+        align: "left",
+        inlines: [{ type: "text", text: "源行内代码", marks: [{ type: "code" }] }],
+      },
+      { id: "dst-1", type: "paragraph", align: "left", inlines: [{ type: "text", text: "第一段目标文字" }] },
+      { id: "dst-2", type: "paragraph", align: "left", inlines: [{ type: "text", text: "第二段目标文字" }] },
+    ],
+  };
+  const origRangeClientRects = Range.prototype.getClientRects;
+  const origRangeBoundingRect = Range.prototype.getBoundingClientRect;
+  const origTextClientRects = (Text.prototype as any).getClientRects;
+  const zeroRect = { x: 0, y: 0, left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0, toJSON() {} };
+  Range.prototype.getClientRects = (() => [zeroRect]) as any;
+  Range.prototype.getBoundingClientRect = (() => zeroRect) as any;
+  (Text.prototype as any).getClientRects = () => [zeroRect];
+  try {
+  mockDocument(painterDoc);
+  render(<App />);
+  await screen.findByText("第一段目标文字");
+
+  const findTextPos = (needle: string): number => {
+    let found = -1;
+    editorAccess.current.state.doc.descendants((node: any, pos: number) => {
+      if (found === -1 && node.isText && typeof node.text === "string") {
+        const idx = node.text.indexOf(needle);
+        if (idx >= 0) found = pos + idx;
+      }
+    });
+    return found;
+  };
+
+  // 把光标放到源标题里并设置居中对齐
+  const srcPos = findTextPos("源标题");
+  expect(srcPos).toBeGreaterThan(0);
+  act(() => {
+    editorAccess.current.chain().setTextSelection({ from: srcPos, to: srcPos + 2 }).setTextAlign("center").run();
+  });
+
+  const painterBtn = screen.getByRole("button", { name: "格式刷" });
+  const wrap = document.querySelector(".tiptap-wrap") as HTMLElement;
+
+  // 1) 单击进入单次模式
+  fireEvent.click(painterBtn, { detail: 1 });
+  expect(painterBtn.classList.contains("active")).toBe(true);
+  expect(painterBtn.getAttribute("aria-pressed")).toBe("true");
+  expect(wrap.classList.contains("format-painter-active")).toBe(true);
+
+  // 2) 仅触发 selectionUpdate（模拟拖动过程中未松开鼠标）：不应提前应用或退出格式刷
+  const dst1Pos = findTextPos("第一段目标文字");
+  expect(dst1Pos).toBeGreaterThan(0);
+  act(() => {
+    editorAccess.current.commands.setTextSelection({ from: dst1Pos, to: dst1Pos + 3 });
+  });
+  expect(painterBtn.classList.contains("active")).toBe(true);
+  expect(wrap.classList.contains("format-painter-active")).toBe(true);
+  expect(editorAccess.current.isActive("bold")).toBe(false);
+
+  // 3) 松开鼠标 mouseup 后才真正应用（含行内 + 段落），且单次模式自动退出
+  fireEvent.mouseUp(wrap);
+  await waitFor(() => {
+    expect(wrap.classList.contains("format-painter-active")).toBe(false);
+  });
+  expect(painterBtn.getAttribute("aria-pressed")).toBe("false");
+  expect(editorAccess.current.isActive("bold")).toBe(true);
+  expect(editorAccess.current.isActive("italic")).toBe(true);
+  expect(editorAccess.current.isActive("link")).toBe(true);
+  expect(editorAccess.current.getAttributes("link").href).toBe("https://example.com");
+  expect(editorAccess.current.isActive("heading", { level: 2 })).toBe(true);
+  expect(editorAccess.current.isActive({ textAlign: "center" })).toBe(true);
+
+  // 3b) 单独验证行内 code 格式采集与应用
+  const codeSrcPos = findTextPos("源行内代码");
+  act(() => {
+    editorAccess.current.commands.setTextSelection({ from: codeSrcPos, to: codeSrcPos + 2 });
+  });
+  fireEvent.click(painterBtn, { detail: 1 });
+  const dst1CodePos = findTextPos("目标文字");
+  expect(dst1CodePos).toBeGreaterThan(0);
+  act(() => {
+    editorAccess.current.commands.setTextSelection({ from: dst1CodePos, to: dst1CodePos + 2 });
+  });
+  fireEvent.mouseUp(wrap);
+  await waitFor(() => {
+    expect(editorAccess.current.isActive("code")).toBe(true);
+  });
+
+  // 回到源标题以便双击锁定连续刷
+  const srcPosAgain = findTextPos("源标题");
+  act(() => {
+    editorAccess.current.commands.setTextSelection({ from: srcPosAgain, to: srcPosAgain + 2 });
+  });
+
+  // 4) 双击锁定连续模式：可连续应用多处
+  fireEvent.doubleClick(painterBtn);
+  await waitFor(() => {
+    expect(screen.getByRole("button", { name: "格式刷(连)" })).toBeTruthy();
+  });
+  const lockedBtn = screen.getByRole("button", { name: "格式刷(连)" });
+  expect(lockedBtn.classList.contains("locked")).toBe(true);
+  expect(wrap.classList.contains("format-painter-active")).toBe(true);
+
+  const dst2Pos = findTextPos("第二段目标文字");
+  expect(dst2Pos).toBeGreaterThan(0);
+  act(() => {
+    editorAccess.current.commands.setTextSelection({ from: dst2Pos, to: dst2Pos + 3 });
+  });
+  fireEvent.mouseUp(wrap);
+  await waitFor(() => {
+    expect(editorAccess.current.isActive("bold")).toBe(true);
+  });
+  // 连续模式下不会自动退出
+  expect(screen.getByRole("button", { name: "格式刷(连)" })).toBeTruthy();
+  expect(wrap.classList.contains("format-painter-active")).toBe(true);
+
+  // 5) Escape 键取消
+  fireEvent.keyDown(window, { key: "Escape" });
+  await waitFor(() => {
+    expect(wrap.classList.contains("format-painter-active")).toBe(false);
+  });
+  expect(screen.getByRole("button", { name: "格式刷" }).getAttribute("aria-pressed")).toBe("false");
+  } finally {
+    Range.prototype.getClientRects = origRangeClientRects;
+    Range.prototype.getBoundingClientRect = origRangeBoundingRect;
+    if (origTextClientRects) (Text.prototype as any).getClientRects = origTextClientRects;
+    else delete (Text.prototype as any).getClientRects;
+  }
+});
+
+test("file menu opens cleanly and home view groups, filters, and opens recent docs", async () => {
+  const now = Date.now();
+  const recentItems = [
+    { path: "E:\\docs\\today.json", title: "今日评审纪要", opened_at_ms: now, is_lark: false, lark_url: null },
+    { path: "E:\\docs\\lark-week.json", title: "飞书周报同步稿", opened_at_ms: now - 3 * 86_400_000, is_lark: true, lark_url: "https://feishu.cn/docx/abc" },
+  ];
+  vi.mocked(invoke).mockImplementation(async (name: string) => {
+    if (name === "load_initial_doc") return { doc: initialDoc, path: "" };
+    if (name === "get_agent_api_info") return { url: "http://127.0.0.1:17890", rest_url: "", mcp_url: "http://127.0.0.1:17890/mcp", token: "temp" };
+    if (name === "issue_permanent_agent_config") return { url: "http://127.0.0.1:17890", rest_url: "", mcp_url: "http://127.0.0.1:17890/mcp", token: "perm-tok" };
+    if (name === "list_recent_docs") return recentItems;
+    if (name === "open_recent_doc") return { doc: { ...initialDoc, doc_id: "today", meta: { title: "今日评审纪要", authors: [] }, blocks: [{ id: "t1", type: "paragraph", inlines: [{ type: "text", text: "纪要正文" }] }] }, path: "E:\\docs\\today.json" };
+    if (["list_doc_history", "list_structural_templates", "list_pending_pairings", "list_trusted_agents"].includes(name)) return [];
+    return null;
+  });
+
+  render(<App />);
+  await screen.findByText("原始内容");
+
+  fireEvent.click(screen.getByRole("button", { name: "文件" }));
+  expect(screen.getByRole("button", { name: /返回首页/ })).toBeTruthy();
+  expect(screen.getByRole("button", { name: /打开 JSON 文档/ })).toBeTruthy();
+
+  fireEvent.click(screen.getByRole("button", { name: /返回首页/ }));
+  const home = await screen.findByRole("region", { name: "文档首页" });
+  expect(within(home).getByText("今天")).toBeTruthy();
+  expect(within(home).getByText("7天内")).toBeTruthy();
+  expect(within(home).getByText("今日评审纪要")).toBeTruthy();
+  expect(within(home).getByText("飞书周报同步稿")).toBeTruthy();
+
+  fireEvent.change(within(home).getByPlaceholderText("搜索文档标题或路径..."), { target: { value: "飞书" } });
+  expect(within(home).queryByText("今日评审纪要")).toBeNull();
+  expect(within(home).getByText("飞书周报同步稿")).toBeTruthy();
+
+  fireEvent.change(within(home).getByPlaceholderText("搜索文档标题或路径..."), { target: { value: "" } });
+  fireEvent.click(within(home).getByText("今日评审纪要"));
+  await screen.findByText("纪要正文");
+
+  const writeText = vi.fn(async () => {});
+  Object.defineProperty(window, "isSecureContext", { configurable: true, value: true });
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+  fireEvent.click(screen.getByRole("button", { name: "Agent 配置" }));
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith("issue_permanent_agent_config", { clientName: null }));
+  await waitFor(() => expect(writeText).toHaveBeenCalledWith(expect.stringContaining("perm-tok")));
+});
+
+test("home lark drive lists cloud files, drills into folders, and imports docx", async () => {
+  vi.mocked(invoke).mockImplementation(async (name: string, args?: any) => {
+    if (name === "load_initial_doc") return { doc: initialDoc, path: "" };
+    if (name === "get_agent_api_info") return { url: "http://127.0.0.1:17890", rest_url: "", mcp_url: "http://127.0.0.1:17890/mcp", token: "temp" };
+    if (name === "list_lark_drive_files_cmd") {
+      if (args?.folderToken === "fld_1") {
+        return {
+          files: [{ token: "dox_sub", name: "子目录评审稿", doc_type: "docx", url: "https://example.feishu.cn/docx/dox_sub", parent_token: "fld_1", created_time: "1700000001", modified_time: "1700000002" }],
+          has_more: false,
+        };
+      }
+      return {
+        files: [
+          { token: "fld_1", name: "项目文档", doc_type: "folder", url: "https://example.feishu.cn/drive/folder/fld_1", parent_token: "", created_time: "1700000001", modified_time: "1700000002" },
+          { token: "dox_root", name: "示例云文档", doc_type: "docx", url: "https://example.feishu.cn/docx/dox_root", parent_token: "", created_time: "1700000001", modified_time: "1700000002" },
+        ],
+        has_more: false,
+      };
+    }
+    if (name === "import_from_lark") {
+      return { doc: { ...initialDoc, doc_id: "imported", meta: { title: "子目录评审稿", authors: [] }, blocks: [{ id: "imp1", type: "paragraph", inlines: [{ type: "text", text: "来自飞书的正文" }] }] }, path: "E:\\imports\\dox_sub.json" };
+    }
+    if (["list_doc_history", "list_recent_docs", "list_structural_templates", "list_pending_pairings", "list_trusted_agents"].includes(name)) return [];
+    return null;
+  });
+
+  render(<App />);
+  await screen.findByText("原始内容");
+  fireEvent.click(screen.getByRole("button", { name: "首页" }));
+  const home = await screen.findByRole("region", { name: "文档首页" });
+  fireEvent.click(within(home).getByRole("button", { name: "飞书文档" }));
+
+  await within(home).findByText("示例云文档");
+  expect(within(home).getByText("项目文档")).toBeTruthy();
+
+  fireEvent.click(within(home).getByText("项目文档"));
+  await within(home).findByText("子目录评审稿");
+  expect(within(home).getByRole("button", { name: "项目文档" })).toBeTruthy();
+
+  fireEvent.click(within(home).getByText("子目录评审稿"));
+  await screen.findByText("来自飞书的正文");
+  expect(invoke).toHaveBeenCalledWith("import_from_lark", { url: "https://example.feishu.cn/docx/dox_sub" });
 });
