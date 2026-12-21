@@ -2,10 +2,22 @@ pub mod lark;
 
 use doc_core::{Block, BlockKind, DocError, Document, Inline};
 pub use lark::{
-    document_to_lark_xml, fetch_document_from_lark, fetch_document_from_lark_with_progress,
-    lark_xml_to_document, list_lark_history, revert_lark_history, search_lark_docs,
-    sync_document_to_lark, sync_document_to_lark_with_progress, LarkFetchResult, LarkHistoryEntry,
-    LarkImportProgress, LarkSearchItem, LarkSyncPlugin, LarkSyncResult,
+    add_lark_comment, add_lark_reply, copy_lark_drive_file_raw, copy_lark_file,
+    document_to_lark_xml, download_lark_cover, download_lark_media, fetch_document_from_lark,
+    fetch_document_from_lark_with_progress, get_lark_history_revert_status,
+    get_lark_permission_setting, get_lark_wiki_node, insert_lark_media, lark_xml_to_document,
+    list_lark_comments, list_lark_comments_raw, list_lark_drive_files, list_lark_history, list_lark_wiki_nodes,
+    list_lark_wiki_spaces, preview_lark_media, react_lark_reply, resolve_lark_comment,
+    restore_lark_comment, revert_lark_history, search_lark_docs, sync_document_to_lark,
+    sync_document_to_lark_with_progress, update_lark_doc, update_lark_reply, update_lark_title,
+    update_lark_whiteboard, upload_lark_media, validate_lark_draft_script, LarkAddCommentRequest,
+    LarkAddReplyRequest, LarkCommentEntry, LarkCopyRequest, LarkCopyResult, LarkDriveFileItem,
+    LarkDriveFileListResult, LarkFetchResult,
+    LarkHistoryEntry, LarkHistoryRevertStatus, LarkImportProgress, LarkListCommentsRequest,
+    LarkMediaInsertRequest, LarkMediaUploadRequest, LarkReactReplyRequest, LarkReplyElement,
+    LarkScriptRequest, LarkSearchItem, LarkSyncPlugin, LarkSyncResult, LarkUpdateCommand,
+    LarkUpdateRequest, LarkUpdateTitleRequest, LarkUpdateReplyRequest, LarkWhiteboardUpdateRequest,
+    LarkWikiNode, LarkWikiNodeListRequest, LarkWikiSpace,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

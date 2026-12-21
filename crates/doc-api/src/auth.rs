@@ -237,6 +237,28 @@ impl DocumentStore {
         auth.trusted.iter().map(|a| a.info(true)).chain(auth.session.iter().map(|a| a.info(false))).collect()
     }
 
+    /// Issue (or reuse by exact client name) a permanent agent token stored in `trusted-agents.json`.
+    pub fn ensure_persistent_agent_token(&self, client_name: &str) -> Result<(TrustedAgentInfo, String), String> {
+        let clean_name: String = client_name.trim().chars().filter(|c| !c.is_control()).take(64).collect();
+        let clean_name = if clean_name.is_empty() { "默认本地 Agent (永久)".to_string() } else { clean_name };
+        let mut auth = self.auth.lock().map_err(|_| "授权状态不可用".to_string())?;
+        if let Some(existing) = auth.trusted.iter().find(|a| a.client_name == clean_name) {
+            return Ok((existing.info(true), existing.token.clone()));
+        }
+        let agent = StoredAgent {
+            id: uuid::Uuid::new_v4().to_string(),
+            client_name: clean_name,
+            token: random_secret(),
+            created_at_ms: now_ms(),
+            last_used_at_ms: None,
+        };
+        let mut updated = auth.trusted.clone();
+        updated.push(agent.clone());
+        auth.save_trusted(&updated).map_err(|e| format!("保存永久 Agent 令牌失败: {e}"))?;
+        auth.trusted = updated;
+        Ok((agent.info(true), agent.token))
+    }
+
     pub fn revoke_trusted_agent(&self, id: &str) -> Result<(), String> {
         let mut auth = self.auth.lock().map_err(|_| "授权状态不可用".to_string())?;
         if auth.trusted.iter().any(|a| a.id == id) {
@@ -507,6 +529,20 @@ mod tests {
         assert!(dir.join("runtime.json").exists());
         other.remove_runtime_info().unwrap();
         assert!(!dir.join("runtime.json").exists());
+        cleanup(&dir);
+    }
+
+    #[tokio::test]
+    async fn persistent_token_reuses_same_name_and_survives_restart() {
+        let (store, dir) = test_store();
+        let (info1, tok1) = store.ensure_persistent_agent_token("默认本地 Agent (永久)").unwrap();
+        assert!(info1.remembered);
+        let (info2, tok2) = store.ensure_persistent_agent_token("默认本地 Agent (永久)").unwrap();
+        assert_eq!(info1.id, info2.id);
+        assert_eq!(tok1, tok2);
+        let restarted = super::super::tests::make_store();
+        restarted.set_auth_storage_dir(dir.clone()).unwrap();
+        assert_eq!(authorized(&build_router(restarted, PathBuf::from(".")), &tok1).await, StatusCode::OK);
         cleanup(&dir);
     }
 }
